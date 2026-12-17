@@ -15,6 +15,9 @@
 """
 import base64, os, sys, datetime, subprocess, time, urllib.request, re
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from evidence_core import bad_page_reason, classify_pdf_text
+
 ROOT = os.path.dirname(os.path.abspath(__file__))
 # 浏览器配置是运行时状态，放 ~/.agents/state/ 而不放在 skill 目录里（与 pkulaw-browser 同一约定）：
 # 3 万多个文件留在 skill 目录会让 Codex 扫描 ~/.agents/skills 时撞上遍历上限。2026-09-23 由 scripts/_chrome_profile 迁出。
@@ -176,9 +179,23 @@ def handle_captcha(ctx, pg, wait_s=None):
     return res["state"] in ("solved", "human_solved")
 
 
-def cmd_one(url, filename, force=False):
+def _quarantine_one(path: str) -> str:
+    """Move an invalid one-page print next to the normal output, out of the way."""
+    qdir = os.path.join(os.path.dirname(path), "异常页_不得作为底稿")
+    os.makedirs(qdir, exist_ok=True)
+    dest = os.path.join(qdir, os.path.basename(path))
+    if os.path.exists(dest):
+        stem, ext = os.path.splitext(os.path.basename(path))
+        dest = os.path.join(qdir, f"{stem}-{int(time.time())}{ext}")
+    os.replace(path, dest)
+    return dest
+
+
+def cmd_one(url, filename, force=False) -> int:
+    """One-page convenience capture.  Return 0 on save, non-zero on refusal."""
     from playwright.sync_api import sync_playwright
     filename = filename.replace("YYYYMMDD", datetime.date.today().strftime("%Y%m%d"))
+    keep_page = False
     with sync_playwright() as p:
         br = connect(p)
         ctx = br.contexts[0]
@@ -187,17 +204,38 @@ def cmd_one(url, filename, force=False):
             pg.goto(url, wait_until="domcontentloaded", timeout=60000)
             pg.wait_for_timeout(3500)
             if not handle_captcha(ctx, pg):
-                print("       验证码自动未通过，未落盘。请在浏览器窗口人工完成后重跑。")
-                return
+                print("       验证码自动未通过，未落盘。任务页已保留在常驻浏览器；"
+                      "请人工完成后重跑。")
+                keep_page = True
+                return 2
+            if not force:
+                try:
+                    title0 = pg.title()
+                    body0 = pg.locator("body").inner_text(timeout=5000)
+                except Exception as exc:
+                    print(f"[跳过] 无法读取页面：{exc}")
+                    return 2
+                reason0 = bad_page_reason(body0, title0, pg.url)
+                if reason0:
+                    print(f"[跳过] 实时页面判为无效（{reason0}），未打印")
+                    return 2
             path, title, hit = grab(ctx, pg, filename, force=force)
             if path is None:
                 print(f"[跳过] 标题「{title}」含 {hit} —— 疑为登录/验证页，未落盘")
                 print("       请在浏览器窗口处理后重跑；--force 仅会保存到异常页隔离目录")
-                return
+                return 2
+            if not force:
+                result, why = classify_pdf_text(pdf_text(path))
+                if "无效证据页" in result:
+                    qpath = _quarantine_one(path)
+                    print(f"[隔离] 存档 PDF 无效（{why}），已移入 {os.path.basename(qpath)}")
+                    return 2
+                print(f"PDF 初判: {result}（{why}）")
             print(f"标题: {title}")
             print(f"已保存: {os.path.basename(path)}  ({os.path.getsize(path)} bytes)")
+            return 0
         finally:
-            if not pg.is_closed():
+            if not pg.is_closed() and not keep_page:
                 pg.close()
 
 
@@ -213,6 +251,6 @@ if __name__ == "__main__":
     elif c == "one":
         if "--no-captcha" in sys.argv:
             os.environ["WEB_EVIDENCE_CAPTCHA"] = "off"
-        cmd_one(sys.argv[2], sys.argv[3], "--force" in sys.argv)
+        raise SystemExit(cmd_one(sys.argv[2], sys.argv[3], "--force" in sys.argv))
     else:
         print(__doc__)

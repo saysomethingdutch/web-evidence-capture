@@ -655,7 +655,7 @@ Chrome 打印的页眉印 `document.title`、页脚印完整网址，**每页都
 判定前先剥掉每页首行和末行：
 
 ```python
-def _strip_print_furniture(text):
+def strip_print_furniture(text):
     out = []
     for page in text.split("\f"):
         lines = [x for x in page.splitlines() if x.strip()]

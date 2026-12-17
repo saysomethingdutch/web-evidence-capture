@@ -23,6 +23,10 @@ CHROME = os.environ.get(
     "WEB_EVIDENCE_CHROME",
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
 )
+FONT = os.environ.get(
+    "WEB_EVIDENCE_TEST_FONT",
+    "/System/Library/Fonts/Supplemental/Arial.ttf",
+)
 
 try:
     import ddddocr  # noqa: F401
@@ -45,14 +49,13 @@ RESULT_HTML = """<!doctype html><html><body><h1>检索结果</h1>
 <p>共检索到 0 条结果</p></body></html>"""
 
 
-@unittest.skipUnless(HAVE_E2E and os.path.exists(CHROME),
-                     "需要 ddddocr、Pillow、Playwright 与本地 Chrome")
+@unittest.skipUnless(HAVE_E2E and os.path.exists(CHROME) and os.path.exists(FONT),
+                     "需要 ddddocr、Pillow、Playwright、本地 Chrome 与测试字体")
 class ImageCaptchaE2E(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         im = Image.new("RGB", (160, 60), "white")
-        font = ImageFont.truetype(
-            "/System/Library/Fonts/Supplemental/Arial.ttf", 32)
+        font = ImageFont.truetype(FONT, 32)
         ImageDraw.Draw(im).text((8, 8), "A7K9", font=font, fill="black")
         buf = io.BytesIO()
         im.save(buf, "PNG")

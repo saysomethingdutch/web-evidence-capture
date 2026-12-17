@@ -18,6 +18,7 @@
   python3 audit_evidence.py 进度_xxx.json 留痕目录 --json 复核结果.json
 """
 from __future__ import annotations
+import argparse
 import json
 import os
 import re
@@ -90,20 +91,42 @@ def audit_one(rec: dict, path: str) -> list[str]:
     return why
 
 
-def main() -> int:
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    if len(args) < 2:
-        print(__doc__)
-        return 2
-    ledger, outdir = args[0], args[1]
-    dump = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--json=")), None)
+def _resolve_evidence_path(ledger: str, outdir: str, rec: dict) -> str:
+    """台账里的 file 通常相对台账目录；同时兼容直接传 PDF 目录的旧用法。"""
+    raw = rec.get("file", "")
+    if os.path.isabs(raw):
+        return raw
+    ledger_dir = os.path.dirname(os.path.abspath(ledger))
+    candidates = [
+        os.path.join(ledger_dir, raw),              # documented runner layout
+        os.path.join(outdir, raw),                 # outdir == ledger dir
+        os.path.join(outdir, os.path.basename(raw))  # outdir == PDF directory
+    ]
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return candidates[0]
 
-    d = json.load(open(ledger, encoding="utf-8"))
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="复核已落盘的留痕 PDF（默认只报告）")
+    ap.add_argument("ledger")
+    ap.add_argument("outdir", nargs="?", default=None,
+                    help="PDF 目录（可省略；默认按台账目录解析 file 路径）")
+    ap.add_argument("--json", dest="dump", default=None)
+    ap.add_argument("--strict", action="store_true", help="有可疑项时退出码 1")
+    args = ap.parse_args()
+    ledger = args.ledger
+    outdir = args.outdir or os.path.dirname(os.path.abspath(ledger))
+    dump = args.dump
+
+    with open(ledger, encoding="utf-8") as f:
+        d = json.load(f)
     bad, ok = [], 0
     for key, rec in sorted(d.items()):
         if not isinstance(rec, dict) or not rec.get("file"):
             continue
-        why = audit_one(rec, os.path.join(outdir, rec["file"]))
+        why = audit_one(rec, _resolve_evidence_path(ledger, outdir, rec))
         if why:
             bad.append({"key": key, "问题": "；".join(why), "file": rec["file"],
                         "result": rec.get("result")})
@@ -117,9 +140,10 @@ def main() -> int:
         print("\n" + "=" * 96)
         print("标着「无记录」却被判可疑的，优先处理 —— 它们会直接走进查询笔录。")
     if dump:
-        json.dump(bad, open(dump, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+        with open(dump, "w", encoding="utf-8") as f:
+            json.dump(bad, f, ensure_ascii=False, indent=1)
         print(f"\n→ {dump}")
-    return 0
+    return 1 if (args.strict and bad) else 0
 
 
 if __name__ == "__main__":

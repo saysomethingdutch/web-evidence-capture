@@ -48,10 +48,21 @@ iframe 跨 frame 支持和「颜色/形状一样」的语义点选已记在 [`TO
 
 ## 接入
 
-`runner_template.py` 在每次 goto 后、`_wait_result` 轮询中、`valid_result_page` 后、
-grab 前都会调用 `captcha_resolver.resolve`；`capture.py one` 在打印前调用一次。
-`resolve` 返回非 `solved` 时，runner 抛 `CaptchaBlocked`，**整批停止等人工**
-（不要继续下一个主体），重跑时用台账断点续跑。
+`runner_template.py` 在每次 goto 后、`_wait_result` 轮询中、最后一次 `valid_result_page`
+之前调用 `captcha_resolver.resolve`。**最后一个 gate 之后先重新 `valid_result_page` 再
+立即 `grab`**，中间不放可能等待或改变页面的调用——否则会把旧 proof 拼到新页面
+（audit F01，已修）。`capture.py one` 打印前会拒绝实时的错误/验证页，打印后再判存档
+PDF，无效则移入 `异常页_不得作为底稿/`；`needs_manual` 时保留任务页并非零退出。
+
+`resolve` 的 state 与调用方去向：
+
+| state | 含义 | 调用方 |
+|---|---|---|
+| `none` / `disabled` | 没有信号 / 被开关关闭 | 继续原流程 |
+| `solved` / `human_solved` | 自动或等候人工清掉，已确认无残留 | 继续，但仍必须结果页验证 + 存档 PDF 判定 |
+| `needs_manual` | 仍有人机验证 | runner 抛 `CaptchaBlocked`，整批停止等人工；CLI 非零退出 |
+
+重跑用台账断点续跑；不要继续下一个主体。
 
 自定义 runner 只需两行：
 
@@ -73,8 +84,7 @@ if res["state"] == "needs_manual":
  ]}
 ```
 
-`state`：`none` 无信号｜`solved` 自动通过且确认没有残留信号｜`human_solved` 等待期间
-被人手动清掉｜`needs_manual` 仍有人机验证，必须停｜`disabled` 被开关关闭。
+`state` 除上表五种外没有别的；只有 `needs_manual` 会让 runner 抛 `CaptchaBlocked`。
 
 ### CLI
 
@@ -125,10 +135,12 @@ python3 -m pip install -r requirements.txt
 ddddocr 官方 README 写「最大 Python 3.12」，但本机 3.14.7 跑通；保守选官方支持
 的 Python 3.10–3.12 更稳。系统还要有 Google Chrome、poppler（`pdftotext`）。
 
-`python3 -m unittest discover -s tests -v` 现有 19 项：证据分层 / `strip_print_furniture`
+`python3 -m unittest discover -s tests -v` 现有 32 项：证据分层 / `strip_print_furniture`
 共享；点选词解析；分配问题；合成滑块缺口；Playwright 下的验证码信号/滑块结构；
 本地 HTTPServer 上的图形码（识别→填框→提交→结果页）和滑块（结构→拖动→成功）端到端。
-**这些只覆盖代码逻辑和 HTML 结构，不代表任何具体政务站的识别成功率**；新站要实测，
+另有 7 项以真实 Chrome 打印/共享分类器跑的 runner 证据回归：F01 校验后跳转、
+F02 旧表单结果失效、F05 限流停批、F06 点击后异常不二次提交、F04/F08 单页拒收与退出码。
+**这些用合成页面和合成图，不代表任何具体政务站的识别成功率**；新站要实测，
 按 `verified_sites.json` 的纪律重新验证。
 
 CNKI 的实测数字来自 `cnki-browser`（同一套算法、知网专用选择器）：点选 15/15，
@@ -142,14 +154,14 @@ Rust 移植是 [mzdk100/ddddocr-rs](https://github.com/mzdk100/ddddocr-rs)。
 | | 原版 Python ddddocr | ddddocr-rs |
 |---|---|---|
 | 社区 | ~15,030 stars / 2,378 forks / 123 open issues | ~27 stars / 3 forks / 1 open issue |
-| 最近提交 | 2026-03-10；PyPI 1.6.1（当前安装） | 2026-12-14；crate 0.1.1 |
+| 最新提交 / 仓库推送 | 默认分支 `c40f56f`，2026-03-06；`pushed_at` 2026-03-10；PyPI 1.6.1 | 默认分支 `651d969`，2026-12-14；crate 0.1.1 |
 | 能力 | classification、`probability` + confidence、目标检测 `detection`、`slide_match` / `slide_comparison`、颜色过滤、自定义模型、字符集、HTTP API | **只有 classification**（返回 `String`） |
 | 置信度 | 有（逐 step 概率） | 无；无法按阈值拒答 |
 | 检测 / 点选字 | 有 | 无 → 点选验证码做不了 |
 | 滑块 | 有（内置两个匹配算法；本 skill 自己用 OpenCV 结构解法） | 无 |
 | 模型 | 包内带 common_old/common/common_det.onnx | 要自己另找 `ddddocr.onnx`；README 说可从原版仓库拿 |
 | 依赖 | Python + onnxruntime，已在本机与 cnki-browser 实跑 | Rust ≥1.92、ort 2.0.0-rc.15（预发布） |
-| 工程状态 | 长期维护；本机已有实测 | 最近 CI（2026-12-14）在 `Run tests` 步骤失败；[issue #1](https://github.com/mzdk100/ddddocr-rs/issues/1)「识别正确率是0，全部乱码」仍 open |
+| 工程状态 | 长期维护；本机已有实测 | GitHub Actions run `49253426931`（2026-12-14）：Build 成功、Run tests 失败；[issue #1](https://github.com/mzdk100/ddddocr-rs/issues/1)「识别正确率是0，全部乱码」仍 open |
 
 结论：**用原版 Python ddddocr**。它不但是我们需要的唯一一个同时具备「检测 + 概率」
 的实现，而且在本机与 `cnki-browser` 已有可复现的成功数据。ddddocr-rs 目前只能做

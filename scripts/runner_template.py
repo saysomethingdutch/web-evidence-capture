@@ -28,6 +28,7 @@ from evidence_core import (
     bad_page_reason,
     classify_pdf_text,
     file_sha256,
+    is_blocking_reason,
 )
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -151,6 +152,14 @@ def _has_result_signal(pg, cfg: dict, home_url: str) -> bool:
         return False
 
 
+def _page_fingerprint(pg) -> tuple[str, str]:
+    """Current page identity: used to prove a form submit actually changed the page."""
+    try:
+        return (pg.url, pg.locator("body").inner_text(timeout=2000))
+    except Exception:
+        return ("", "")
+
+
 def _captcha_gate(ctx, page, events: list | None = None) -> None:
     """Try the local resolver whenever a captcha is visible; raise on failure."""
     import captcha_resolver
@@ -168,7 +177,7 @@ def _captcha_gate(ctx, page, events: list | None = None) -> None:
 
 
 def _wait_result(ctx, source_pg, before_pages: set, home_url: str, cfg: dict,
-                 captcha_events: list | None = None):
+                 captcha_events: list | None = None, before_fingerprint=None):
     """同时观察 popup 和同页结果；popup 的 about:blank 要等到真实 URL 出现。"""
     deadline = time.time() + float(cfg.get("result_timeout", 12))
     while time.time() < deadline:
@@ -190,6 +199,11 @@ def _wait_result(ctx, source_pg, before_pages: set, home_url: str, cfg: dict,
             except Exception:
                 pass
         if _has_result_signal(source_pg, cfg, home_url):
+            # A form may already contain a result block from the previous query.
+            # It is not a result signal until this submission changed the page.
+            if before_fingerprint is not None and _page_fingerprint(source_pg) == before_fingerprint:
+                source_pg.wait_for_timeout(300)
+                continue
             source_pg.wait_for_timeout(int(cfg.get("settle_ms", 2500)))
             return source_pg, False
         source_pg.wait_for_timeout(300)
@@ -236,38 +250,36 @@ def do_form_search(ctx, pg, cfg: dict, keyword: str,
 
     home_url = pg.url
     before_pages = set(ctx.pages)
+    before_fingerprint = _page_fingerprint(pg)
     clicked = False
     for selector in _button_candidates(cfg):
+        button = pg.locator(selector)
+        if not _visible(button):
+            continue
         try:
-            button = pg.locator(selector)
-            if not _visible(button):
-                continue
             button.first.click(timeout=4000)
-            clicked = True
-            result_pg, is_popup = _wait_result(
-                ctx, pg, before_pages, home_url, cfg, captcha_events)
-            if result_pg:
-                return result_pg, is_popup, None
-            return None, False, f"已点击 {selector}，但未观察到结果页信号"
-        except CaptchaBlocked:
-            raise
         except Exception:
             continue
+        clicked = True
+        # From here on the page may already have received a click.  Do NOT catch
+        # and continue the candidate loop: that would submit the same search twice.
+        result_pg, is_popup = _wait_result(
+            ctx, pg, before_pages, home_url, cfg, captcha_events,
+            before_fingerprint)
+        if result_pg:
+            return result_pg, is_popup, None
+        return None, False, f"已点击 {selector}，但未观察到结果页信号"
 
     if not clicked and cfg.get("allow_enter", True):
-        try:
-            box = _first_visible(pg, input_sel)
-            if box is None:
-                raise RuntimeError("检索输入框已不可用")
-            box.press("Enter")
-            result_pg, is_popup = _wait_result(
-                ctx, pg, before_pages, home_url, cfg, captcha_events)
-            if result_pg:
-                return result_pg, is_popup, None
-        except CaptchaBlocked:
-            raise
-        except Exception:
-            pass
+        box = _first_visible(pg, input_sel)
+        if box is None:
+            return None, False, "检索输入框已不可用"
+        box.press("Enter")
+        result_pg, is_popup = _wait_result(
+            ctx, pg, before_pages, home_url, cfg, captcha_events,
+            before_fingerprint)
+        if result_pg:
+            return result_pg, is_popup, None
     return None, False, "未找到可用搜索按钮，回车也未触发结果页"
 
 
@@ -353,15 +365,19 @@ def main() -> int:
                         manual_list.append(f"{sid} {code}：未知站点类型 {cfg['type']}")
                         continue
 
+                    prefix = "_".join(map(safe_name, (code, short, sid, cfg["name"])))
+                    pending_name = f"{prefix}-待判定_{TODAY}.pdf"
+                    # _captcha_gate may wait or solve and the page can change.
+                    # Validate after the LAST such call; from here to grab() there
+                    # must be no other call that can wait on/change the page.
                     _captcha_gate(ctx, result_pg, captcha_events)
                     ok, proof = valid_result_page(result_pg, cfg, keyword)
                     if not ok:
                         manual_list.append(f"{sid} {code}：{proof}")
+                        if is_blocking_reason(proof):
+                            batch_blocked = True
+                            break
                         continue
-
-                    prefix = "_".join(map(safe_name, (code, short, sid, cfg["name"])))
-                    pending_name = f"{prefix}-待判定_{TODAY}.pdf"
-                    _captcha_gate(ctx, result_pg, captcha_events)
                     path, title, hit = grab(
                         ctx,
                         result_pg,
@@ -424,6 +440,9 @@ def main() -> int:
                     batch_blocked = True
                 except Exception as exc:
                     manual_list.append(f"{sid} {code}：{type(exc).__name__}: {str(exc)[:120]}")
+                    # An unexpected exception leaves the page in an unknown state;
+                    # stop rather than opening the next subject.  Resume from ledger.
+                    batch_blocked = True
                 finally:
                     if is_popup and result_pg is not None and not result_pg.is_closed():
                         result_pg.close()

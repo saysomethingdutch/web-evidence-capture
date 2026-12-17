@@ -1,5 +1,27 @@
 # Changelog
 
+## 2026-12-17 — 审计修复（AUDIT_REPORT F01–F09 等）
+
+- **F01**：把最后一次 captcha gate 放到 `valid_result_page()` 之前；gate 之后到
+  `grab()` 之间不再有任何会等待/改变页面的调用。页面在 gate 期间变了，会被新校验拒绝。
+- **F02**：表单提交前记录页面指纹（URL + body text），提交后结果区必须真正变化，
+  旧结果才会被当作新结果（不会再把上一个主体的零条归给新主体）。
+- **F03**：配置了 `result_region_pattern` 时，计数和「暂无数据」等空措辞都只在结果区内
+  判；区域模式不命中时转人工。
+- **F04/F08**：`capture.py one` 打印前拒绝实时错误/验证页，打印后用共享分类器检查存档
+  PDF，无效件隔离；`needs_manual` 时不再关闭任务页，CLI 返回非零退出码。
+- **F05**：识别到访问过于频繁 / 认证前置 / WAF 等等站点级原因时 `batch_blocked`，
+  停止余下主体并保留断点；其它 unexpected exception 也停止本批。
+- **F06**：点击成功之后不再被候选按钮循环的 `except Exception: continue` 吞掉，
+  不会对同一按钮二次提交。
+- **F07**：剥离页眉页脚后正文为空 / 过短（只剩 Chrome 页眉页脚）的 PDF 判为无效证据页。
+- **F09**：`audit_evidence.py` 以台账目录解析 `file`（也兼容 PDF 目录），支持
+  `--json FILE` 与 `--json=FILE`；加 `--strict`，有可疑项时退出码 1。
+- **F11**：Linux 使用 `opencv-python-headless` 的依赖声明；缺 numpy/OpenCV/字体时
+  测试 skip 而不是失败。**F12/F13**：修正状态表 / manual 释义 / 旧函数名与
+  ddddocr 对比表的日期及 CI run 编号。
+- 测试从 19 项增至 32 项：补 F01–F08 的 runner/one 回归和审计路径单测。
+
 ## 2026-12-17 — 本地 captcha resolver
 
 ### Added
@@ -11,7 +33,7 @@
   永不靠低置信度猜测；多轮处理连环验证；检测扫描整个 browser context。
 - `references/captcha-resolver.md`：能力边界、调用时机、环境变量、台账字段、实测环境，
   以及 ddddocr 与 ddddocr-rs 的对比选型。
-- `tests/`：19 项 unittest，覆盖证据分类/共享工具、点选词解析、分配问题、合成滑块缺口、
+- `tests/`：32 项 unittest，覆盖证据分类/共享工具、点选词解析、分配问题、合成滑块缺口、
   Playwright 下的验证码信号与滑块结构，以及本地 HTTPServer 上的图形码 / 滑块端到端。
 - `requirements.txt`；README 增加安装与自检说明。
 
@@ -33,5 +55,5 @@
 ### Known limits
 
 - 不处理登录、短信、实名认证、机构账号、iframe 内验证码、reCAPTCHA/hCaptcha。
-- 19 项测试只在合成页面/合成图上验证了代码逻辑，不代表任何一个具体政务站的识别率；
+- 32 项测试只在合成页面/合成图上验证了代码逻辑，不代表任何一个具体政务站的识别率；
   新站仍须按 `verified_sites.json` 的纪律实测后才能改变其 status。

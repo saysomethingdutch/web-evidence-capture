@@ -26,6 +26,14 @@ try:
 except Exception:  # pragma: no cover - optional dependency
     HAVE_PLAYWRIGHT = False
 
+try:
+    import cv2  # noqa: F401
+    import numpy  # noqa: F401
+
+    HAVE_NUMPY_CV2 = True
+except Exception:  # pragma: no cover - optional dependency
+    HAVE_NUMPY_CV2 = False
+
 
 class PureTests(unittest.TestCase):
     def test_parse_click_words_bracket_variants(self):
@@ -34,15 +42,18 @@ class PureTests(unittest.TestCase):
         self.assertEqual(cr.parse_click_words("请按顺序点击「甲、乙」"), ["甲", "乙"])
         self.assertEqual(cr.parse_click_words("请输入验证码"), [])
 
+    @unittest.skipUnless(HAVE_NUMPY_CV2, "需要 numpy 与 OpenCV")
     def test_best_assignment_uses_each_box_once(self):
         path, scores = cr._best_assignment([[0.9, 0.1, 0.1], [0.2, 0.8, 0.1]])
         self.assertEqual(path, [0, 1])
         self.assertAlmostEqual(scores[0], 0.9)
         self.assertAlmostEqual(scores[1], 0.8)
 
+    @unittest.skipUnless(HAVE_NUMPY_CV2, "需要 numpy 与 OpenCV")
     def test_best_assignment_refuses_too_few_boxes(self):
         self.assertIsNone(cr._best_assignment([[0.9], [0.8]]))
 
+    @unittest.skipUnless(HAVE_NUMPY_CV2, "需要 numpy 与 OpenCV")
     def test_slider_target_selftest(self):
         # Generates a synthetic background/piece/gap and checks the gap is found.
         self.assertEqual(cr._selftest(), 0)

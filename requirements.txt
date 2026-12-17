@@ -3,6 +3,7 @@
 
 playwright>=1.40
 ddddocr>=1.6.1,<2
-opencv-python>=4.8
+opencv-python>=4.8; sys_platform != "linux"
+opencv-python-headless>=4.8; sys_platform == "linux"
 numpy>=1.24
 Pillow>=9

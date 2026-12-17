@@ -151,8 +151,28 @@ def strip_print_furniture(text: str) -> str:
         lines = [x for x in page.splitlines() if x.strip()]
         if len(lines) > 2:
             lines = lines[1:-1]
+        elif len(lines) == 2 and _looks_like_print_furniture_only(lines):
+            # A body-less print has exactly two lines: the Chrome header and footer.
+            # Only drop both when they really look like print furniture; a short
+            # but real two-line body must survive.
+            lines = []
         out.append("\n".join(lines))
     return "\n".join(out)
+
+
+_PRINT_FOOTER_RE = re.compile(r"(?:https?://|www\.)\S+", re.I)
+_PRINT_PAGENUM_RE = re.compile(r"(?:^|\s)\d{1,3}\s*/\s*\d{1,3}\s*$")
+_PRINT_HEADER_DATE_RE = re.compile(
+    r"\b\d{1,4}[./-]\d{1,2}[./-]\d{1,4}\b|\b\d{1,2}:\d{2}\b|年.{0,3}月|月.{0,3}日")
+
+
+def _looks_like_print_furniture_only(lines: list[str]) -> bool:
+    """True when two lines are Chrome's header (title + date) and footer (URL + n/N)."""
+    return bool(
+        _PRINT_FOOTER_RE.search(lines[1])
+        and _PRINT_PAGENUM_RE.search(lines[1])
+        and _PRINT_HEADER_DATE_RE.search(lines[0])
+    )
 
 
 def classify_pdf_text(
@@ -166,27 +186,33 @@ def classify_pdf_text(
     回显检索词。只有站点配置提供了可复核的结果区正则时，才在结果区内判断
     “真命中/疑拆词”；否则非零结果统一交人工核阅。
     """
-    flat = compact(text)
-    if len(flat) < 20:
-        return "⚠无效证据页", "PDF 无可用文本或正文过短"
+    body = strip_print_furniture(text)
+    if len(compact(body)) < 20:
+        return "⚠无效证据页", "剥离页眉页脚后正文为空或过短"
 
     # **判定前先剥掉打印页眉页脚。** 页眉印的是 document.title，单页应用常年停在
     # 「加载中」；页脚印的是完整网址。这两行是打印器加的，不是页面内容 ——
     # 拿它们去判「页面未渲染完」会把一份正文完好的空结果件判成半成品
     # （内蒙古公安厅：正文写着「相关结果约 0 个」，页眉写着「加载中」）。
     # 页眉页脚里的异常另有两道关拦：grab() 的标题粗筛、archive() 对实时正文的判定。
-    reason = bad_page_reason(strip_print_furniture(text))
+    reason = bad_page_reason(body)
     if reason:
         return "⚠无效证据页", reason
 
-    counts = _counts(flat)
+    # **零结果 / 空措辞也要在「已配置的结果区」里找。** 只看全页时，侧栏收藏夹的
+    # “暂无数据”会把主列表明明有记录的结果页判成无记录（实测 list_sidebar）。
+    # 配置了结果区却提取不到时，不能退回全页判空，直接转人工。
+    region = _extract_result_region(text, result_region_pattern) if result_region_pattern else None
+    if result_region_pattern and region is None:
+        return "★疑模糊匹配需甄别", "配置的结果区正则未命中，需人工确认"
+    scope_flat = compact(region) if region is not None else compact(text)
+    counts = _counts(scope_flat)
     positive_counts = [n for n in counts if n > 0]
     zero_count = any(n == 0 for n in counts)
-    empty_hit = next((p for p in EMPTY_PHRASES if compact(p) in flat), None)
+    empty_hit = next((p for p in EMPTY_PHRASES if compact(p) in scope_flat), None)
 
     # 同一页既写非零计数又写“暂无”时，后者常来自侧栏/空模块；不能直接判无记录。
     if positive_counts:
-        region = _extract_result_region(text, result_region_pattern)
         if region is not None and keyword:
             core = compact(keyword)
             if core and core not in compact(region):
@@ -210,3 +236,21 @@ def result_family(result: str) -> str:
     if "无效证据页" in result:
         return "invalid"
     return "nonempty"
+
+
+# 这些是站点级别的访问控制/认证提示，不是"这一条没查到"。
+# runner 遇到它们必须整批停下，不能把其余主体继续跑完。
+BLOCKING_REASON_HINTS = (
+    "访问过于频繁", "访问频率过高", "访问受限", "请求被阻断", "拒绝访问",
+    "访问被拒绝", "访问异常", "异常访问", "账号被封", "账号封禁", "账号异常",
+    "封禁", "WAF", "HTTP/WAF 拦截页",
+)
+
+
+def is_blocking_reason(reason: str | None) -> bool:
+    """True for auth / risk-control page reasons returned by bad_page_reason()."""
+    if not reason:
+        return False
+    if reason.startswith("认证前置页"):
+        return True
+    return any(hint in reason for hint in BLOCKING_REASON_HINTS)

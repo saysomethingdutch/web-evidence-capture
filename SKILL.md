@@ -45,6 +45,9 @@ python3 scripts/relabel.py --apply 项目进度.json
 python3 scripts/audit_evidence.py 项目进度.json 留痕目录
 ```
 
+`capture.py one` 是单页快查：会挡住明显的错误/验证页，也会隔离无效的存档 PDF，但
+**不做检索字段与结果区绑定，不能替代 runner 的正式留痕**。
+
 **跑批别抢用户的浏览器。** 端口和 profile 两个都要改才是真隔离
 （只改端口会因为 user-data-dir 被锁而起不来）；`WEB_EVIDENCE_HEADLESS=1`
 用 `--headless=new` 跑，不抢屏幕焦点：
@@ -319,7 +322,7 @@ SPA 网站常在 URL 不变的情况下切换站内结果页。`站内第 3 页`
 Chrome 打印的**页眉印 `document.title`、页脚印完整网址，每页都印**。
 这两行是打印器加的，不是页面内容。拿整份 PDF 去判「页面未渲染完」会被页眉带偏：
 单页应用的 title 常年停在「加载中」，而正文早已渲染出「相关结果约 0 个」。
-判定前剥掉每页首末行（`evidence_core._strip_print_furniture`）。
+判定前剥掉每页首末行（`evidence_core.strip_print_furniture`）。
 同理，**加载态词表只扫正文，不扫标题**。
 
 ### 11. 检索的数据集，要对得上你要问的问题
@@ -463,7 +466,11 @@ manifest 只能证明文件如何移动，不能证明内容正确。手工下�
 
   ```bash
   python3 scripts/audit_evidence.py 进度_xxx.json 留痕目录 --json=复核结果.json
+  # 自动流程加 --strict：有可疑项时退出码 1（默认只报告、退出 0）
   ```
+
+  `file` 相对台账目录解析；也可以直接传台账路径、省略 outdir。`--json FILE`
+  与 `--json=FILE` 两种写法都支持。
 
 - **`scripts/rule_by_human.py`** — **记录人工认定并留改判痕迹**。`relabel.py` 是机器重判（从 PDF 重推结论），这个是人拍的板：律师核过原件说「这条可以排除」，台账要记下原判定、原判定理由、改判依据、认定人、改判时间和方法，**PDF 一个字节不动**。新标签保留「（经人工核阅）」字样——它跟机器判的「无记录」份量不同，复核人一眼要能看出哪些格子是人拍的。同名排除尤其要写明「凭什么排除」，写「经核阅无关」等于没写。`--list` 打待核阅清单，`--bulk` 用于人已把全部★件核完的成批认定。
 

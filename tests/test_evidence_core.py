@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -38,6 +39,59 @@ class EvidenceCoreTests(unittest.TestCase):
         import audit_evidence
 
         self.assertIs(audit_evidence.strip_print_furniture, ec.strip_print_furniture)
+
+    def test_sidebar_empty_phrase_does_not_override_the_result_region(self):
+        text = ("页眉\n搜索结果：样本编号 REC-001 名称 SAMPLE-A 类别 公示信息，"
+                "本条记录可在详情页查看。\n我的收藏\n暂无数据\n页脚")
+        pattern = r"搜索结果(.*?)我的收藏"
+        result, _ = ec.classify_pdf_text(text, keyword="SAMPLE-A",
+                                         result_region_pattern=pattern)
+        self.assertTrue(result.startswith("★"), result)
+
+    def test_region_zero_count_still_means_empty(self):
+        text = "页眉\n搜索结果 SAMPLE-A 共 0 条，未找到相关结果。\n我的收藏\n暂无数据\n页脚"
+        result, _ = ec.classify_pdf_text(text, keyword="SAMPLE-A",
+                                         result_region_pattern=r"搜索结果(.*?)我的收藏")
+        self.assertEqual(result, "无记录")
+
+    def test_configured_region_that_does_not_match_is_manual(self):
+        result, reason = ec.classify_pdf_text(
+            "页眉\n搜索结果 SAMPLE-A 共 0 条，这是足够长的正文。\n页脚",
+            keyword="SAMPLE-A", result_region_pattern="不存在的区域(.*?)")
+        self.assertTrue(result.startswith("★"), result)
+        self.assertIn("结果区", reason)
+
+    def test_bodyless_print_with_only_header_and_footer_is_invalid(self):
+        text = ("资料查询                                        12/17/26, 12:15 PM\n"
+                "\n\n\n"
+                "https://fixture.invalid/search?q=SAMPLE-A                  1/1\n\f")
+        self.assertEqual(ec.strip_print_furniture(text).strip(), "")
+        result, reason = ec.classify_pdf_text(text, keyword="SAMPLE-A")
+        self.assertTrue(result.startswith("⚠无效证据页"), (result, reason))
+
+    def test_audit_evidence_resolves_file_relative_to_ledger(self):
+        import audit_evidence
+
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "pdf"))
+            pdf = os.path.join(d, "pdf", "one.pdf")
+            with open(pdf, "wb") as f:
+                f.write(b"%PDF-fake")
+            ledger = os.path.join(d, "ledger.json")
+            rec = {"file": "pdf/one.pdf"}
+            # The documented invocation passes the PDF directory as outdir.
+            # The new resolution still starts from the ledger's directory.
+            self.assertEqual(
+                audit_evidence._resolve_evidence_path(ledger, os.path.join(d, "pdf"), rec),
+                pdf,
+            )
+            self.assertEqual(
+                audit_evidence._resolve_evidence_path(ledger, d, rec), pdf)
+
+    def test_blocking_reason_is_limited_to_auth_and_risk_control(self):
+        self.assertTrue(ec.is_blocking_reason("错误/风控页：访问过于频繁"))
+        self.assertTrue(ec.is_blocking_reason("认证前置页：请先登录"))
+        self.assertFalse(ec.is_blocking_reason("未找到可复核的结果页结构信号"))
 
 
 if __name__ == "__main__":
