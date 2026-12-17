@@ -144,7 +144,7 @@ def _extract_result_region(text: str, result_region_pattern: str | None) -> str 
     return m.group(1) if m.lastindex else m.group(0)
 
 
-def _strip_print_furniture(text: str) -> str:
+def strip_print_furniture(text: str) -> str:
     """去掉每页的首行（页眉：标题+时间）和末行（页脚：网址+页码）。"""
     out = []
     for page in text.split("\f"):
@@ -175,7 +175,7 @@ def classify_pdf_text(
     # 拿它们去判「页面未渲染完」会把一份正文完好的空结果件判成半成品
     # （内蒙古公安厅：正文写着「相关结果约 0 个」，页眉写着「加载中」）。
     # 页眉页脚里的异常另有两道关拦：grab() 的标题粗筛、archive() 对实时正文的判定。
-    reason = bad_page_reason(_strip_print_furniture(text))
+    reason = bad_page_reason(strip_print_furniture(text))
     if reason:
         return "⚠无效证据页", reason
 

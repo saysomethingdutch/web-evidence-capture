@@ -25,6 +25,9 @@ import subprocess
 import sys
 import urllib.parse
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from evidence_core import strip_print_furniture
+
 CAPTCHA = re.compile(r"验证码|滑块|拖动.{0,4}完成|人机验证|安全验证|captcha", re.I)
 LOADING = re.compile(r"正在搜索|正在加载|正在查询|加载中|请稍[后候]|loading", re.I)
 RESULT = re.compile(r"相关结果|搜索结果|检索结果|查询结果|共\s*\d|检索到|找到|条结果|"
@@ -39,21 +42,6 @@ FRAGMENT_OK = set()
 def pdf_text(path: str) -> str:
     return subprocess.run(["pdftotext", "-layout", path, "-"],
                           capture_output=True, text=True, timeout=180).stdout
-
-
-def strip_furniture(text: str) -> str:
-    """去掉每页首行（页眉：标题+时间）和末行（页脚：网址+页码）。
-
-    页眉印的是 document.title，单页应用常年停在「加载中」；
-    不剥掉就会把正文完好的空结果件判成半成品。
-    """
-    out = []
-    for page in text.split("\f"):
-        lines = [x for x in page.splitlines() if x.strip()]
-        if len(lines) > 2:
-            lines = lines[1:-1]
-        out.append("\n".join(lines))
-    return "\n".join(out)
 
 
 def result_region(text: str, two_page: bool) -> str:
@@ -79,7 +67,7 @@ def audit_one(rec: dict, path: str) -> list[str]:
 
     if len(body) < 120:
         why.append(f"结果页近乎空白（{len(body)} 字）—— 多半是前端没渲染完就打印了")
-    m = LOADING.search(strip_furniture(text))
+    m = LOADING.search(strip_print_furniture(text))
     if m:
         why.append(f"正文留着加载态「{m.group(0)}」")
     m = CAPTCHA.search(text)

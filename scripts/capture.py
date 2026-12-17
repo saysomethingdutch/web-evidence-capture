@@ -2,7 +2,8 @@
 """网页合规留痕底座 —— Chrome 真实打印，页眉带查询时间、页脚带完整网址。
 
 架构：浏览器常驻。start 开一次，之后所有脚本连上去干活，浏览器不关。
-人工在这个窗口里登录/过验证码，脚本复用同一会话批量打印。
+人工在这个窗口里登录/过实名验证，脚本复用同一会话批量打印。
+普通图形/滑块验证码先走 captcha_resolver 本地识别；解不了再转人工。
 
 用法：
   python3 capture.py start                启动常驻浏览器（首次需人工登录各站）
@@ -147,6 +148,16 @@ def pdf_text(path):
                           capture_output=True, text=True).stdout
 
 
+def handle_captcha(ctx, pg, wait_s=None):
+    """Return True when a visible captcha was cleared (or none was present)."""
+    import captcha_resolver
+    res = captcha_resolver.resolve(ctx, pg, human_wait=wait_s)
+    if res["state"] in ("none", "disabled"):
+        return True
+    print(f"[captcha] {captcha_resolver.describe(res)}")
+    return res["state"] in ("solved", "human_solved")
+
+
 def cmd_one(url, filename, force=False):
     from playwright.sync_api import sync_playwright
     filename = filename.replace("YYYYMMDD", datetime.date.today().strftime("%Y%m%d"))
@@ -157,6 +168,9 @@ def cmd_one(url, filename, force=False):
         try:
             pg.goto(url, wait_until="domcontentloaded", timeout=60000)
             pg.wait_for_timeout(3500)
+            if not handle_captcha(ctx, pg):
+                print("       验证码自动未通过，未落盘。请在浏览器窗口人工完成后重跑。")
+                return
             path, title, hit = grab(ctx, pg, filename, force=force)
             if path is None:
                 print(f"[跳过] 标题「{title}」含 {hit} —— 疑为登录/验证页，未落盘")
@@ -179,6 +193,8 @@ if __name__ == "__main__":
     elif c == "stop":
         cmd_stop()
     elif c == "one":
+        if "--no-captcha" in sys.argv:
+            os.environ["WEB_EVIDENCE_CAPTCHA"] = "off"
         cmd_one(sys.argv[2], sys.argv[3], "--force" in sys.argv)
     else:
         print(__doc__)

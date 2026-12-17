@@ -1,0 +1,8 @@
+# web-evidence-capture — Python dependencies
+# 系统依赖：Google Chrome；poppler（pdftotext / pdfunite）。
+
+playwright>=1.40
+ddddocr>=1.6.1,<2
+opencv-python>=4.8
+numpy>=1.24
+Pillow>=9

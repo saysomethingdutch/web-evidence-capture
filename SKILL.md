@@ -27,7 +27,7 @@ description: |
 ## 快速开始
 
 ```bash
-# 1. 起一个带调试端口的真实 Chrome（人工在这个窗口里登录/过验证码）
+# 1. 起一个带调试端口的真实 Chrome（人工在这个窗口里登录；图形/滑块验证见 captcha resolver）
 #    登录状态保存在 ~/.agents/state/web-evidence-capture/chrome-profile（不在 skill 目录里）
 python3 scripts/capture.py start
 
@@ -55,7 +55,8 @@ WEB_EVIDENCE_HEADLESS=1 python3 scripts/capture.py start
 ```
 
 换无头之前拿一份已有的有头件同站同词重跑、逐字对拍（抹掉时间戳）。
-需要人工过验证码、滑块的站不能用无头。
+自动解不了的验证码、需要人工登录/实名的站不能用无头（普通图形/滑块验证由
+`scripts/captcha_resolver.py` 本地处理，见下文）。
 
 打印参数用 `scripts/capture.py` 里的 `PDF_OPTS`，它生成的 PDF 页眉右侧是**查询时间**、页脚左侧是**完整网址**、右侧是**页码**——这是律所/监管对留痕件的基本要求，截图拼接达不到。`date`/`url`/`pageNumber`/`totalPages` 是 Chrome 打印的内置占位符，会自动填充。
 
@@ -155,6 +156,20 @@ B 的判据最硬也最好解释给律师听：**"搜完整公司名 42 条，�
 落判定之前先测一下：`pdfimages -list x.pdf` 有整页位图、而 `pdftotext` 只有
 页眉页脚，就是图片式。**只能渲染出来看**（`pdftoppm -png`），或退而用**页数**
 做命中量的粗代理（无结果页通常 1 页，有结果的 2 页以上）。
+
+### 2c. 验证码通过 ≠ 检索成功（captcha resolver）
+
+`scripts/captcha_resolver.py` 只在**结果页验证之前**清掉人机验证门：图形码、点选文字、滑块。
+
+- `resolve(ctx, pg)` 返回 `state=solved` 只说明验证层过了。立刻回到第 1 条：重新读
+  URL/标题/正文确认结果页，再按第 3 条打印临时 PDF、用存档 PDF 判结论。
+  **把「验证码没了」当「无记录」，等于把没查写成查了没有。**
+- resolver 不碰检索字段、不碰关键词；只点自己识别到的验证码。把握不够就换图或返回
+  `needs_manual`，不瞎点。
+- 过不了就停整批、转人工。不要连续重试、换账号、找打码平台。登录、短信、实名认证仍只能人做。
+- 台账记 `captcha` 字段（state / methods / attempts / seconds）；PDF 不动，复核人能看到这次
+  自动过验证的痕迹。
+- 细节、开关和已知边界：`references/captcha-resolver.md`。
 
 ### 3. 先验证结果页，再以归档 PDF 判结论
 
@@ -382,7 +397,21 @@ manifest 只能证明文件如何移动，不能证明内容正确。手工下�
 
 ### 人机配合
 
-验证码、滑块、实名登录**不要试图绕过**（既不可靠也不合适）。正确的分工是：
+先分清要过的是哪种门：
+
+| 门 | 谁来做 | 工具 |
+|---|---|---|
+| 普通图形验证码 / 点选文字 / 滑块拼图 | 先自动，失败转人工 | `scripts/captcha_resolver.py`（本地 ddddocr + OpenCV，不联网） |
+| 登录、短信、实名认证、机构账号 | 只能人工 | 有头 Chrome 里做一次，复用同一会话 |
+| 访问受限 / 封禁 / 申诉提示 | 必须人工 | 停整批，从已验证台账断点恢复 |
+
+自动能解的站，`capture.py one` 和 `runner_template.py` 会先调
+`captcha_resolver.resolve(ctx, pg)`；解不了（`needs_manual`）就**整批停**
+（runner 抛 `CaptchaBlocked`），人工在专用 Chrome 里完成后再从台账断点续跑。
+`WEB_EVIDENCE_CAPTCHA=off` 可关掉自动识别；`WEB_EVIDENCE_CAPTCHA_WAIT=300`
+可以让它等人工最多 300 秒。
+
+手工兜底：
 
 1. 人在有头浏览器里登录/过验证一次
 2. 脚本连上同一个浏览器（CDP）或复用同一个用户数据目录，批量打印
@@ -392,11 +421,16 @@ manifest 只能证明文件如何移动，不能证明内容正确。手工下�
 
 认证和风控信号应“整批停止”，而不是对当前主体反复重试。部分 SPA 会在原结果页仍然可见时另开 `noauth`、登录或验证码标签页，因此脚本应在关键操作前后扫描整个浏览器上下文。一旦出现访问受限、封禁或申诉提示，由人工处理后再从已验证台账断点恢复，不得通过轮换账号或绕过验证规避站点控制。
 
+**不做的事**：不用外部打码平台、不轮换账号、不在连续报错后猛冲；自动识别只在本地、
+按保守置信度，把握不够宁可换图/转人工。
+
 ## 参考文件
 
 按需读取，不用一次性全看：
 
 - **`references/site-patterns.md`** — 站点类型手册：URL 可拼参数型、JS 触发型、SPA 型、验证码型、WAF 拦无头型，各自的识别特征和处理方式。**接手新站点时先读这个**。
+- **`references/captcha-resolver.md`** — 本地 captcha resolver：支持哪三种验证码、什么时候调用、置信度闸门、环境变量、台账字段，以及 ddddocr 与原版 ddddocr-rs 的选型对比。
+- **`TODO.md`** — captcha resolver 的待办：iframe 内验证码、带颜色/形状语义的点选题、真实站点回归集。
 - **`references/commercial-report-platforms.md`** — 企查查、启信宝正式报告专项：登录态复用、报告列表/生成/报告中心/下载的接口分界、额度副作用、幂等检查，以及不用 Computer Use 的低 token 路径。**需要下载企业信用报告时读这个**。
 - **`references/pitfalls.md`** — 环境与技术坑：Chrome 远程调试限制、用户数据目录锁、进程抢占、CDP 连接失败的兜底、无头 vs 有头的风控差异，以及**归档撞名怎么按内容命名、去重怎么不丢覆盖**。**脚本跑不起来、行为诡异、或复核抓出一批可疑件时读这个**。
 - **`references/legal-dd.md`** — 尽职调查网络核查专业模块：渠道体系、主体×渠道矩阵、报告期口径、留痕份数口径、查询笔录要求。**做 IPO/并购尽调网核时读这个**。
@@ -406,11 +440,12 @@ manifest 只能证明文件如何移动，不能证明内容正确。手工下�
 ## 脚本
 
 - **`scripts/capture.py`** — 底座。启动/连接常驻 Chrome、单页留痕、`PDF_OPTS`、落盘前的标题黑名单校验。其他脚本 import 它。
+- **`scripts/captcha_resolver.py`** — 本地图形/滑块验证码 resolver（ddddocr + OpenCV）。`resolve(ctx, pg)` 返回 state；`probe` / `solve` / `selftest` 三个 CLI。只是清掉人机验证门，**不是结果页判据**。`runner_template.py` 和 `capture.py one` 已接入。
 - **`scripts/evidence_core.py`** — runner 与 relabel 共用的错误页识别、PDF 分类、原子写台账和哈希工具。修改词表或判定优先级只改这里。
 - **`scripts/runner_template.py`** — 配置驱动的单页批量 runner，含结果页验证、popup/同页处理、临时打印、PDF 判定、隔离和断点续跑。多页任务必须在复制改造时另加分页状态验证和整组原子提交，不能直接循环调用后逐页记完成。
 - **`scripts/relabel.py`** — 复核器。默认只报告；`--apply` 才同步订正台账、PDF 文件名和 SHA-256。**每批跑完都要执行**。
 - **`scripts/archive_manifest.py`** — 下载件批量归档。CSV 明确指定源文件、目标目录和新文件名；默认预演，`--apply` 后复制并校验哈希，`--move` 才删除源文件。
-- **`scripts/verified_sites.json`** — 全国性检索入口库。每条记录入口 URL/参数、`exp` 结果区基准、验证日期，以及 `status` 分级：`verified`（入口和 exp 都实测确认）/ `probed`（跑通过但入口是通用探测得到的，用前须重新确认）/ `manual`（登录、验证码，不绕过）/ `disabled`（已知会产出错误结果）。**照抄 `probed` 的配置去批量跑是本 skill 最典型的出假证据方式**——分级就是为了拦这个。
+- **`scripts/verified_sites.json`** — 全国性检索入口库。每条记录入口 URL/参数、`exp` 结果区基准、验证日期，以及 `status` 分级：`verified`（入口和 exp 都实测确认）/ `probed`（跑通过但入口是通用探测得到的，用前须重新确认）/ `manual`（登录、验证码等，按人机配合处理；有 captcha resolver 也**不代表**可以直接批量跑，要逐站实测后才能改 status）/ `disabled`（已知会产出错误结果）。**照抄 `probed` 的配置去批量跑是本 skill 最典型的出假证据方式**——分级就是为了拦这个。
 - **`scripts/entry_triage.py`** — **入口甄别，批量跑之前的第一道工序**。拿一个杜撰的、不存在的主体名去打每个入口，按对照页表现分成精确型/分词型/待定/报错型（判定纪律第 1 条）。实测一批 58 个政府部门入口，直接拿来用会有近四成产出假证据或假结论。对照组只读文本不打印，杜撰名不进底稿。
 
   ```bash

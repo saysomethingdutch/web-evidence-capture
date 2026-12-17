@@ -36,6 +36,10 @@ DEFAULT_LOG = os.path.join(ROOT, "进度.json")
 TODAY = datetime.date.today().strftime("%Y%m%d")
 DEFAULT_GAP = (4.0, 9.0)
 
+
+class CaptchaBlocked(RuntimeError):
+    """验证码还在，自动没过：整批停下等人工，绝不继续打印。"""
+
 # 复制改造时替换这里，或使用 --config JSON。
 SITES = {
     "S1": {
@@ -147,10 +151,29 @@ def _has_result_signal(pg, cfg: dict, home_url: str) -> bool:
         return False
 
 
-def _wait_result(ctx, source_pg, before_pages: set, home_url: str, cfg: dict):
+def _captcha_gate(ctx, page, events: list | None = None) -> None:
+    """Try the local resolver whenever a captcha is visible; raise on failure."""
+    import captcha_resolver
+
+    res = captcha_resolver.resolve(ctx, page)
+    if res["state"] in ("none", "disabled"):
+        return
+    if events is not None:
+        events.append(captcha_resolver.ledger_record(res))
+    if res["state"] in ("solved", "human_solved"):
+        print(f"[captcha] {captcha_resolver.describe(res)}")
+        return
+    print(f"[captcha] {captcha_resolver.describe(res)}", file=sys.stderr)
+    raise CaptchaBlocked(captcha_resolver.describe(res))
+
+
+def _wait_result(ctx, source_pg, before_pages: set, home_url: str, cfg: dict,
+                 captcha_events: list | None = None):
     """同时观察 popup 和同页结果；popup 的 about:blank 要等到真实 URL 出现。"""
     deadline = time.time() + float(cfg.get("result_timeout", 12))
     while time.time() < deadline:
+        # 验证层可能开在同一标签或新标签：先查整个上下文，再相信结果信号。
+        _captcha_gate(ctx, source_pg, captcha_events)
         new_pages = [p for p in ctx.pages if p not in before_pages and not p.is_closed()]
         if new_pages:
             candidate = new_pages[-1]
@@ -195,7 +218,8 @@ def _button_candidates(cfg: dict) -> list[str]:
     return out
 
 
-def do_form_search(ctx, pg, cfg: dict, keyword: str):
+def do_form_search(ctx, pg, cfg: dict, keyword: str,
+                   captcha_events: list | None = None):
     """填表并只触发一次搜索；返回结果 page 与是否 popup。
 
     一旦某个按钮成功点击，就不再继续尝试其他按钮，防止连续点击多个提交控件。
@@ -220,10 +244,13 @@ def do_form_search(ctx, pg, cfg: dict, keyword: str):
                 continue
             button.first.click(timeout=4000)
             clicked = True
-            result_pg, is_popup = _wait_result(ctx, pg, before_pages, home_url, cfg)
+            result_pg, is_popup = _wait_result(
+                ctx, pg, before_pages, home_url, cfg, captcha_events)
             if result_pg:
                 return result_pg, is_popup, None
             return None, False, f"已点击 {selector}，但未观察到结果页信号"
+        except CaptchaBlocked:
+            raise
         except Exception:
             continue
 
@@ -233,9 +260,12 @@ def do_form_search(ctx, pg, cfg: dict, keyword: str):
             if box is None:
                 raise RuntimeError("检索输入框已不可用")
             box.press("Enter")
-            result_pg, is_popup = _wait_result(ctx, pg, before_pages, home_url, cfg)
+            result_pg, is_popup = _wait_result(
+                ctx, pg, before_pages, home_url, cfg, captcha_events)
             if result_pg:
                 return result_pg, is_popup, None
+        except CaptchaBlocked:
+            raise
         except Exception:
             pass
     return None, False, "未找到可用搜索按钮，回车也未触发结果页"
@@ -283,6 +313,7 @@ def main() -> int:
     done = load_ledger(log_path)
     counts = {"★有结果需核阅": 0, "无记录": 0, "★疑模糊匹配需甄别": 0}
     manual_list: list[str] = []
+    batch_blocked = False
 
     with sync_playwright() as p:
         browser = connect(p)
@@ -297,11 +328,13 @@ def main() -> int:
                 pg = ctx.new_page()
                 result_pg = None
                 is_popup = False
+                captcha_events = []
                 try:
                     if cfg["type"] == "url":
                         url = cfg["tmpl"].format(q=urllib.parse.quote(keyword))
                         pg.goto(url, wait_until=cfg.get("wait", "domcontentloaded"), timeout=60000)
                         pg.wait_for_timeout(int(cfg.get("settle_ms", 3500)))
+                        _captcha_gate(ctx, pg, captcha_events)
                         result_pg = pg
                     elif cfg["type"] == "form":
                         pg.goto(
@@ -310,7 +343,9 @@ def main() -> int:
                             timeout=60000,
                         )
                         pg.wait_for_timeout(int(cfg.get("entry_settle_ms", 2000)))
-                        result_pg, is_popup, error = do_form_search(ctx, pg, cfg, keyword)
+                        _captcha_gate(ctx, pg, captcha_events)
+                        result_pg, is_popup, error = do_form_search(
+                            ctx, pg, cfg, keyword, captcha_events)
                         if not result_pg:
                             manual_list.append(f"{sid} {code}：{error}")
                             continue
@@ -318,6 +353,7 @@ def main() -> int:
                         manual_list.append(f"{sid} {code}：未知站点类型 {cfg['type']}")
                         continue
 
+                    _captcha_gate(ctx, result_pg, captcha_events)
                     ok, proof = valid_result_page(result_pg, cfg, keyword)
                     if not ok:
                         manual_list.append(f"{sid} {code}：{proof}")
@@ -325,6 +361,7 @@ def main() -> int:
 
                     prefix = "_".join(map(safe_name, (code, short, sid, cfg["name"])))
                     pending_name = f"{prefix}-待判定_{TODAY}.pdf"
+                    _captcha_gate(ctx, result_pg, captcha_events)
                     path, title, hit = grab(
                         ctx,
                         result_pg,
@@ -375,9 +412,16 @@ def main() -> int:
                         "date": TODAY,
                         "pdf_result_region_pattern": cfg.get("pdf_result_region_pattern"),
                     }
+                    if captcha_events:
+                        done[key]["captcha"] = captcha_events
                     atomic_write_json(log_path, done)
                     counts[result] = counts.get(result, 0) + 1
                     print(f"{sid} {cfg['name']} / {code} {short}: ✓ {result}（{reason}）")
+                except CaptchaBlocked as exc:
+                    manual_list.append(
+                        f"{sid} {code}：验证码未通过，整批停止等人工（{exc}）"
+                    )
+                    batch_blocked = True
                 except Exception as exc:
                     manual_list.append(f"{sid} {code}：{type(exc).__name__}: {str(exc)[:120]}")
                 finally:
@@ -385,7 +429,11 @@ def main() -> int:
                         result_pg.close()
                     if not pg.is_closed():
                         pg.close()
+                if batch_blocked:
+                    break
                 time.sleep(random.uniform(*gap))
+            if batch_blocked:
+                break
 
     try:
         if not os.listdir(pending_dir):
