@@ -18,6 +18,8 @@
 ### Changed
 
 - `scripts/capture.py`：`one` 在打印前调用 resolver；`--no-captcha` 可关自动识别。
+  另外 `start` 显式打开 `about:blank` 并 `start_new_session=True`，`connect` 在没有
+  page tab 时经 HTTP `/json/new` 补一个空白页（`connect_over_cdp` 的 no-page 类报错）。
 - `scripts/runner_template.py`：goto 之后、等待结果时、grab 之前接入 resolver。自动不通过
   抛 `CaptchaBlocked` 并**整批停止**等人工；台账新增 `captcha` 字段（state / methods /
   attempts / seconds），PDF 不变。

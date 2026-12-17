@@ -82,7 +82,12 @@ def cmd_start():
     if os.environ.get("WEB_EVIDENCE_HEADLESS", "").lower() in ("1", "true", "yes"):
         args += ["--headless=new", "--window-size=1440,900",
                  "--disable-gpu", "--hide-scrollbars"]
-    subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # A fresh profile opens chrome://newtab/; Playwright connect_over_cdp hangs on
+    # that first page (observed 2026-12-17, Chrome 159).  About:blank is immediately
+    # connectable.  start_new_session keeps Chrome alive after this launcher exits.
+    args.append("about:blank")
+    subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
     for _ in range(30):
         time.sleep(1)
         if alive():
@@ -103,6 +108,19 @@ def connect(p):
     if not alive():
         print("常驻浏览器未运行，请先执行：python3 capture.py start")
         sys.exit(1)
+    # If the last tab was closed, connect_over_cdp can fail with "Browser context
+    # management is not supported".  Open a blank tab through the HTTP endpoint.
+    try:
+        import json
+        with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/json/list", timeout=2) as r:
+            tabs = json.load(r)
+        if not any(t.get("type") == "page" for t in tabs):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{PORT}/json/new?about:blank", method="PUT")
+            urllib.request.urlopen(req, timeout=5).read()
+            time.sleep(0.5)
+    except Exception:
+        pass
     endpoint = f"http://127.0.0.1:{PORT}"
     # 新版 Chrome 的默认上下文可能拒绝 Browser.setDownloadBehavior。
     # 本项目使用的 Playwright 提供 no_defaults=True，可跳过这项连接默认设置；
