@@ -28,7 +28,9 @@ from evidence_core import (
     atomic_write_json,
     bad_page_reason,
     classify_pdf_text,
+    compact,
     file_sha256,
+    has_positive_count,
     is_blocking_reason,
 )
 
@@ -46,6 +48,23 @@ class CaptchaBlocked(RuntimeError):
 def _blocking_http_status(status) -> bool:
     """Actual main-document response status that means the query did not run."""
     return status in (401, 403, 407, 412, 429) or (isinstance(status, int) and status >= 500)
+
+
+def _blocking_page_reason(pg, keyword: str | None = None) -> str | None:
+    """站点级限制提示；有明确正结果计数的文章引用不算限制（审计 R09）。"""
+    try:
+        body = pg.locator("body").inner_text(timeout=2000)
+        title = pg.title()
+    except Exception:
+        return None
+    reason = bad_page_reason(body, title, pg.url)
+    if not reason or not is_blocking_reason(reason):
+        return None
+    if keyword and has_positive_count(body) and (
+            keyword in urllib.parse.unquote(pg.url) or compact(keyword) in compact(body)):
+        # A normal result page whose snippet quotes “访问过于频繁” is not a block.
+        return None
+    return reason
 
 
 # 复制改造时替换这里，或使用 --config JSON。
@@ -223,6 +242,9 @@ def _wait_result(ctx, source_pg, before_pages: set, home_url: str, cfg: dict,
     while time.time() < deadline:
         # 验证层可能开在同一标签或新标签：先查整个上下文，再相信结果信号。
         _captcha_gate(ctx, source_pg, captcha_events)
+        blocked = _blocking_page_reason(source_pg, keyword)
+        if blocked:
+            raise RuntimeError("站点级限制（等待结果时）：" + blocked)
         new_pages = [p for p in ctx.pages if p not in before_pages and not p.is_closed()]
         if new_pages:
             ready = []
@@ -359,7 +381,11 @@ def valid_result_page(pg, cfg: dict, keyword: str) -> tuple[bool, str]:
         return False, f"无法读取页面：{exc}"
     reason = bad_page_reason(body, title, pg.url)
     if reason:
-        return False, reason
+        # 文章/结果摘要会引用“访问过于频繁”等词；明确的正计数 + 检索词回显
+        # 说明这是结果页而非限制页（审计 R09）。
+        if not (keyword and has_positive_count(body) and (
+                keyword in urllib.parse.unquote(pg.url) or compact(keyword) in compact(body))):
+            return False, reason
     # 配置了的强条件不能失败后再让通用 “搜索结果” 标记兜底（审计 R04）。
     # `result_selector` / `result_url_regex` 一旦配置就是必要条件。
     strong = []
@@ -451,6 +477,11 @@ def main() -> int:
                             break
                         pg.wait_for_timeout(int(cfg.get("entry_settle_ms", 2000)))
                         _captcha_gate(ctx, pg, captcha_events)
+                        blocked = _blocking_page_reason(pg, keyword)
+                        if blocked:
+                            manual_list.append(f"{sid} {code}：{blocked}，整批停止")
+                            batch_blocked = True
+                            break
                         result_pg, is_popup, error = do_form_search(
                             ctx, pg, cfg, keyword, captcha_events)
                         if not result_pg:
@@ -495,6 +526,15 @@ def main() -> int:
                         qpath = quarantine(path, out_dir, pending_name)
                         manual_list.append(
                             f"{sid} {code}：打印件无效（{reason}），已隔离 {os.path.basename(qpath)}"
+                        )
+                        if is_blocking_reason(reason):
+                            batch_blocked = True
+                            break
+                        continue
+                    if reason.startswith("配置的结果区正则未命中"):
+                        qpath = quarantine(path, out_dir, pending_name)
+                        manual_list.append(
+                            f"{sid} {code}：{reason}，已隔离 {os.path.basename(qpath)}"
                         )
                         continue
 

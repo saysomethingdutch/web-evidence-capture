@@ -216,6 +216,35 @@ class RunnerEvidenceRegressionTests(unittest.TestCase):
         self.assertIn("访问过于频繁", out)
         self.assertFalse(ledger)
 
+    def test_r09_article_quoting_block_phrase_is_not_a_batch_stop(self):
+        routes = dict(self._routes())
+        routes["/search"] = (
+            "<title>资料</title><h1>搜索结果</h1>"
+            "<p>SAMPLE-A 共 1 条</p>"
+            "<p>使用手册：遇到“访问过于频繁”提示的说明。</p>")
+        ctx = self._context(routes)
+        cfg = {"type": "url", "tmpl": ORIGIN + "/search?q={q}",
+               "result_url_regex": r"/search\?", "settle_ms": 0}
+        rc, out, tmp, ledger = self._run(ctx, cfg, routes, lambda *a, **k: _state_none())
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(ledger, out)
+
+    def test_r09_form_entry_limit_stops_the_batch(self):
+        routes = dict(self._routes())
+        routes["/form"] = "<title>资料</title><p>访问过于频繁</p>"
+        ctx = self._context(routes)
+        opened = []
+        ctx.on("page", lambda p: opened.append(p))
+        cfg = {"type": "form", "url": ORIGIN + "/form", "input": "#q",
+               "button": "#search", "result_selector": "#submitted",
+               "result_timeout": 1, "entry_settle_ms": 0, "settle_ms": 0}
+        targets = [["A", "sampleA", "SAMPLE-A"], ["B", "sampleB", "SAMPLE-B"]]
+        rc, out, tmp, ledger = self._run(
+            ctx, cfg, routes, lambda *a, **k: _state_none(), targets=targets)
+        self.assertEqual(rc, 2, out)
+        self.assertEqual(len(opened), 1, out)
+        self.assertIn("整批停止", out)
+
     def test_f06_exception_after_click_does_not_click_twice(self):
         """F06: once a click has fired, an error must not fall through and click again."""
         form = (

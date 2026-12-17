@@ -102,6 +102,11 @@ def _counts(flat: str) -> list[int]:
     return nums
 
 
+def has_positive_count(text: str) -> bool:
+    """True when text contains an explicit positive result count."""
+    return any(n > 0 for n in _counts(compact(text)))
+
+
 _COUNT_CONTEXT_IGNORE_RE = re.compile(r"收藏|点赞|评论|浏览|关注|粉丝|分享|喜欢|下载")
 
 
@@ -240,7 +245,8 @@ def classify_pdf_text(
     # 页眉页脚里的异常另有两道关拦：grab() 的标题粗筛、archive() 对实时正文的判定。
     reason = bad_page_reason(body)
     if reason:
-        return "⚠无效证据页", reason
+        if not (keyword and has_positive_count(body) and compact(keyword) in body_flat):
+            return "⚠无效证据页", reason
 
     if keyword and compact(keyword) not in body_flat:
         # The footer URL also contains the keyword; only the body (after
