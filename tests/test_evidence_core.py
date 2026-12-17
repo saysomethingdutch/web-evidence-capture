@@ -93,6 +93,40 @@ class EvidenceCoreTests(unittest.TestCase):
         self.assertTrue(ec.is_blocking_reason("认证前置页：请先登录"))
         self.assertFalse(ec.is_blocking_reason("未找到可复核的结果页结构信号"))
 
+    def test_attachment_empty_does_not_override_a_positive_main_total(self):
+        text = (
+            "资料查询                                        12/17/26, 2:57 PM\n\n\n\n\n"
+            "  离线合成样本，仅供软件回归测试，不是实际检索凭证。\n"
+            "  信息中心 公开目录 资料查询 我的收藏 历史记录 办事指南 常见问题 使用帮助\n"
+            "  本次检索共 1 条\n  搜索结果\n  编号 REC-001 名称 SAMPLE-A\n"
+            "  附件列表：暂无数据\n  我的收藏\n\n"
+            "https://fixture.invalid/search?q=SAMPLE-A                       1/1\n\f"
+        )
+        result, _ = ec.classify_pdf_text(text, keyword="SAMPLE-A",
+                                         result_region_pattern="搜索结果(.*?)我的收藏")
+        self.assertTrue(result.startswith("★"), result)
+
+    def test_two_page_self_paged_error_on_last_page_is_not_dropped(self):
+        text = (
+            "离线合成样本，仅供软件回归测试，不是实际检索凭证。\n"
+            "信息中心 公开目录 资料查询 我的收藏 历史记录 办事指南 常见问题 使用帮助\n"
+            "搜索结果\n     共0条\nSAMPLE-A\n"
+            "未找到相关结果。您可以检查输入的关键词或调整日期范围后重新查询。\n"
+            "本次检索的结果和查询条件均在第一页，下面是导出状态。\n"
+            "https://fixture.invalid/search?q=SAMPLE-A 1/2\n\f"
+            "二〇二六年十二月十七日 导出状态：系统出现异常，请稍后重试\n"
+            "https://fixture.invalid/status 2/2\n\f"
+        )
+        self.assertIn("系统出现异常", ec.strip_print_furniture(text))
+        result, _ = ec.classify_pdf_text(text, keyword="SAMPLE-A")
+        self.assertTrue(result.startswith("⚠无效证据页"), result)
+
+    def test_empty_phrase_without_a_configured_region_is_not_enough(self):
+        text = ("页眉\n搜索结果\n编号 REC-001 名称 SAMPLE-A 类别公示信息\n"
+                "暂无数据\n页脚")
+        result, _ = ec.classify_pdf_text(text, keyword="SAMPLE-A")
+        self.assertTrue(result.startswith("★"), result)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,7 +13,7 @@
 其他脚本这样复用：
   from capture import connect, grab, PDF_OPTS
 """
-import base64, os, sys, datetime, subprocess, time, urllib.request, re
+import base64, os, sys, datetime, shutil, subprocess, tempfile, time, urllib.request, re
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from evidence_core import bad_page_reason, classify_pdf_text
@@ -179,9 +179,10 @@ def handle_captcha(ctx, pg, wait_s=None):
     return res["state"] in ("solved", "human_solved")
 
 
-def _quarantine_one(path: str) -> str:
+def _quarantine_one(path: str, qdir: str | None = None) -> str:
     """Move an invalid one-page print next to the normal output, out of the way."""
-    qdir = os.path.join(os.path.dirname(path), "异常页_不得作为底稿")
+    if qdir is None:
+        qdir = os.path.join(os.path.dirname(path), "异常页_不得作为底稿")
     os.makedirs(qdir, exist_ok=True)
     dest = os.path.join(qdir, os.path.basename(path))
     if os.path.exists(dest):
@@ -196,19 +197,29 @@ def cmd_one(url, filename, force=False) -> int:
     from playwright.sync_api import sync_playwright
     filename = filename.replace("YYYYMMDD", datetime.date.today().strftime("%Y%m%d"))
     keep_page = False
-    with sync_playwright() as p:
-        br = connect(p)
-        ctx = br.contexts[0]
-        pg = ctx.new_page()
-        try:
-            pg.goto(url, wait_until="domcontentloaded", timeout=60000)
-            pg.wait_for_timeout(3500)
-            if not handle_captcha(ctx, pg):
-                print("       验证码自动未通过，未落盘。任务页已保留在常驻浏览器；"
-                      "请人工完成后重跑。")
-                keep_page = True
-                return 2
-            if not force:
+    os.makedirs(OUT, exist_ok=True)
+    tmpdir = tempfile.mkdtemp(prefix=".one-", dir=OUT)
+    try:
+        with sync_playwright() as p:
+            br = connect(p)
+            ctx = br.contexts[0]
+            pg = ctx.new_page()
+            try:
+                pg.goto(url, wait_until="domcontentloaded", timeout=60000)
+                pg.wait_for_timeout(3500)
+                if not handle_captcha(ctx, pg):
+                    print("       验证码自动未通过，未落盘。任务页已保留在常驻浏览器；"
+                          "请人工完成后重跑。")
+                    keep_page = True
+                    return 2
+                if force:
+                    path, title, hit = grab(ctx, pg, filename, force=True)
+                    if path is None:
+                        print(f"[跳过] 标题「{title}」含 {hit} —— 未落盘")
+                        return 2
+                    print(f"标题: {title}")
+                    print(f"已保存（诊断隔离区）: {os.path.basename(path)}")
+                    return 0
                 try:
                     title0 = pg.title()
                     body0 = pg.locator("body").inner_text(timeout=5000)
@@ -219,24 +230,35 @@ def cmd_one(url, filename, force=False) -> int:
                 if reason0:
                     print(f"[跳过] 实时页面判为无效（{reason0}），未打印")
                     return 2
-            path, title, hit = grab(ctx, pg, filename, force=force)
-            if path is None:
-                print(f"[跳过] 标题「{title}」含 {hit} —— 疑为登录/验证页，未落盘")
-                print("       请在浏览器窗口处理后重跑；--force 仅会保存到异常页隔离目录")
-                return 2
-            if not force:
-                result, why = classify_pdf_text(pdf_text(path))
+                path, title, hit = grab(ctx, pg, "one.pdf", out_dir=tmpdir, force=False)
+                if path is None:
+                    print(f"[跳过] 标题「{title}」含 {hit} —— 疑为登录/验证页，未落盘")
+                    return 2
+                try:
+                    result, why = classify_pdf_text(pdf_text(path))
+                except Exception as exc:
+                    _quarantine_one(path, os.path.join(OUT, "异常页_不得作为底稿"))
+                    print(f"[隔离] 存档 PDF 读取失败（{type(exc).__name__}: {exc}）")
+                    return 2
                 if "无效证据页" in result:
-                    qpath = _quarantine_one(path)
+                    qpath = _quarantine_one(path, os.path.join(OUT, "异常页_不得作为底稿"))
                     print(f"[隔离] 存档 PDF 无效（{why}），已移入 {os.path.basename(qpath)}")
                     return 2
-                print(f"PDF 初判: {result}（{why}）")
-            print(f"标题: {title}")
-            print(f"已保存: {os.path.basename(path)}  ({os.path.getsize(path)} bytes)")
-            return 0
-        finally:
-            if not pg.is_closed() and not keep_page:
-                pg.close()
+                dest = os.path.join(OUT, filename)
+                if os.path.exists(dest):
+                    print(f"[拒绝] 目标文件已存在，不覆盖：{filename}")
+                    return 2
+                os.replace(path, dest)
+                # 单页快查不绑定检索字段/关键词，不能输出确定性检索结论。
+                print("PDF 已存，但单页快查未绑定检索条件/结果区，不给出检索结论。")
+                print(f"标题: {title}")
+                print(f"已保存: {os.path.basename(dest)}  ({os.path.getsize(dest)} bytes)")
+                return 0
+            finally:
+                if not pg.is_closed() and not keep_page:
+                    pg.close()
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 if __name__ == "__main__":

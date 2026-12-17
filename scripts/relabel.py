@@ -9,7 +9,6 @@
 """
 from __future__ import annotations
 
-import glob
 import json
 import os
 import re
@@ -43,7 +42,7 @@ def pdf_text(path: str) -> tuple[str | None, str | None]:
 
 
 def find_file(ledger_path: str, entry: dict) -> tuple[str | None, str | None]:
-    """优先使用台账相对路径；模糊搜索出现多个同名文件时拒绝猜。"""
+    """只认台账里相对台账目录的原路径；不按 basename 在别处找替身。"""
     base = os.path.dirname(os.path.abspath(ledger_path))
     raw = entry.get("path") or entry.get("file")
     if not raw:
@@ -51,13 +50,7 @@ def find_file(ledger_path: str, entry: dict) -> tuple[str | None, str | None]:
     direct = raw if os.path.isabs(raw) else os.path.join(base, raw)
     if os.path.isfile(direct):
         return direct, None
-    hits = glob.glob(os.path.join(base, "**", os.path.basename(raw)), recursive=True)
-    hits = [p for p in hits if os.path.isfile(p)]
-    if len(hits) == 1:
-        return hits[0], None
-    if len(hits) > 1:
-        return None, f"发现 {len(hits)} 个同名文件，拒绝猜测归属"
-    return None, "存档文件不存在"
+    return None, "存档文件不存在（不按文件名回退）"
 
 
 def proposed_name(entry: dict, old_path: str, new_result: str) -> str | None:
@@ -127,12 +120,18 @@ def main() -> int:
         distribution: dict[str, int] = {}
         for key, entry in done.items():
             if not isinstance(entry, dict) or not (entry.get("file") or entry.get("path")):
+                totals["invalid"] += 1
+                print(f"  ⚠ {key}: 台账记录缺少 file/path，未复核")
                 continue
             totals["checked"] += 1
             evidence_path, err = find_file(ledger_path, entry)
             if err:
                 totals["missing"] += 1
                 print(f"  ⚠ {key}: {err}")
+                continue
+            if entry.get("sha256") and file_sha256(evidence_path) != entry["sha256"]:
+                totals["invalid"] += 1
+                print(f"  ⚠ {key}: 原件 SHA-256 与台账不符，拒绝重判")
                 continue
             text, err = pdf_text(evidence_path)
             if err:

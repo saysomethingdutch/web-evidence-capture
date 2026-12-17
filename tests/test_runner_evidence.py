@@ -147,6 +147,9 @@ class RunnerEvidenceRegressionTests(unittest.TestCase):
             "<section id='submitted'><h1>搜索结果</h1>"
             "<p>上次查询：SAMPLE-OLD　共 0 条</p>"
             "<p>这是上一次查询留下、足以通过旧版结果区检查的说明文字。</p></section>"
+            "<div id='ticker'>1</div>"
+            "<script>setInterval(()=>{const x=document.getElementById('ticker');"
+            "x.textContent=+x.textContent+1},50)</script>"
         )
         routes = dict(self._routes())
         routes["/form"] = "<title>表单检索</title>" + prev
@@ -157,26 +160,44 @@ class RunnerEvidenceRegressionTests(unittest.TestCase):
         rc, out, tmp, ledger = self._run(ctx, cfg, routes, lambda *a, **k: _state_none())
         self.assertEqual(rc, 2, out)
         self.assertFalse(ledger, out)
-        self.assertIn("未观察到结果页信号", out)
+        self.assertIn("属于本次查询的结果页信号", out)
 
     def test_f02_fresh_form_result_is_still_accepted(self):
-        """The new page fingerprint requirement must not block a real refresh."""
+        """A real keyword-bearing request plus a refreshed page is accepted."""
         form = (
-            "<label>关键词 <input id='q'></label>"
-            "<button id='search' onclick=\"document.querySelector('#submitted').innerText="
-            "'搜索结果 SAMPLE-A 共 1 条，样本编号 REC-001，完整记录见详情页。'\">查询</button>"
-            "<section id='submitted'>上次查询：SAMPLE-OLD 共 0 条，等待重新查询。</section>"
+            "<form method='get' action='/search'>"
+            "<label>关键词 <input id='q' name='q'></label>"
+            "<button id='search' type='submit'>查询</button></form>"
         )
         routes = dict(self._routes())
         routes["/form"] = "<title>表单检索</title>" + form
         ctx = self._context(routes)
         cfg = {"type": "form", "url": ORIGIN + "/form", "input": "#q", "button": "#search",
-               "result_selector": "#submitted", "result_timeout": 2,
+               "result_url_regex": r"/search\?", "result_timeout": 2,
                "entry_settle_ms": 0, "settle_ms": 0}
         rc, out, tmp, ledger = self._run(ctx, cfg, routes, lambda *a, **k: _state_none())
         self.assertEqual(rc, 0, out)
         self.assertEqual(ledger["A|X"]["result"], "★有结果需核阅", out)
         self.assertIn("结果计数为非零", ledger["A|X"]["reason"])
+
+    def test_f02_same_text_real_post_refresh_is_accepted(self):
+        """R10: a real POST may legitimately return identical text."""
+        page = (
+            "<form method='post' action='/form'><input id='q' name='q'>"
+            "<button id='search' type='submit'>查询</button></form>"
+            "<section id='submitted'><h1>搜索结果</h1>"
+            "<p>检索主体 SAMPLE-A 共 1 条</p><p>记录 REC-001 完整列表。</p></section>"
+        )
+        ctx = self.browser.new_context(offline=True, service_workers="block")
+        self.addCleanup(ctx.close)
+        ctx.route("**/*", lambda route: route.fulfill(
+            status=200, content_type="text/html; charset=utf-8", body=page))
+        cfg = {"type": "form", "url": ORIGIN + "/form", "input": "#q", "button": "#search",
+               "result_selector": "#submitted", "result_timeout": 2,
+               "entry_settle_ms": 0, "settle_ms": 0}
+        rc, out, tmp, ledger = self._run(ctx, cfg, {}, lambda *a, **k: _state_none())
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(ledger["A|X"]["result"], "★有结果需核阅", out)
 
     def test_f05_access_limit_stops_remaining_targets(self):
         """F05: a risk-control page must stop the batch, not just one item."""
@@ -261,6 +282,42 @@ class RunnerEvidenceRegressionTests(unittest.TestCase):
         self.assertEqual(len(pages), 1)
         self.assertFalse(pages[0].is_closed())
         self.assertIn("任务页已保留", out.getvalue())
+
+    def test_f05_real_http_429_stops_without_printing(self):
+        ctx = self.browser.new_context(offline=True, service_workers="block")
+        self.addCleanup(ctx.close)
+        ctx.route("**/*", lambda route: route.fulfill(
+            status=429, content_type="text/html; charset=utf-8",
+            body="<title>资料查询</title><h1>资料查询</h1>"
+                 "<p>访问受限。本次查询未完成，当前页面仅为结果框架。</p><p>暂无数据</p>"))
+        cfg = {"type": "url", "tmpl": ORIGIN + "/search?q={q}",
+               "result_url_regex": r"/search\?", "settle_ms": 0}
+        rc, out, tmp, ledger = self._run(
+            ctx, cfg, {}, lambda *a, **k: _state_none(),
+            targets=[["A", "sampleA", "SAMPLE-A"], ["B", "sampleB", "SAMPLE-B"]])
+        self.assertEqual(rc, 2, out)
+        self.assertIn("HTTP 429", out)
+        self.assertFalse(ledger)
+
+    def test_f06_one_does_not_overwrite_an_existing_file(self):
+        ctx = self._context(self._routes())
+        tmp = tempfile.mkdtemp(prefix="wec-one-exists-")
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        original = os.path.join(tmp, "single.pdf")
+        with open(original, "wb") as f:
+            f.write(b"ORIGINAL-FILE-BYTES")
+        out = io.StringIO()
+        with mock.patch.object(capture, "OUT", tmp), \
+             mock.patch.object(pw_api, "sync_playwright", lambda: contextlib.nullcontext(None)), \
+             mock.patch.object(capture, "connect",
+                               lambda p: SimpleNamespace(contexts=[ctx])), \
+             mock.patch.object(captcha_resolver, "resolve", lambda *a, **k: _state_none()), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            rc = capture.cmd_one(ORIGIN + "/search?q=SAMPLE-A", "single.pdf")
+        self.assertEqual(rc, 2, out.getvalue())
+        with open(original, "rb") as f:
+            self.assertEqual(f.read(), b"ORIGINAL-FILE-BYTES")
+        self.assertIn("不覆盖", out.getvalue())
 
 
 if __name__ == "__main__":

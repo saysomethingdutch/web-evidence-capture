@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import datetime
+import contextlib
 import json
 import os
 import random
@@ -40,6 +41,12 @@ DEFAULT_GAP = (4.0, 9.0)
 
 class CaptchaBlocked(RuntimeError):
     """验证码还在，自动没过：整批停下等人工，绝不继续打印。"""
+
+
+def _blocking_http_status(status) -> bool:
+    """Actual main-document response status that means the query did not run."""
+    return status in (401, 403, 407, 412, 429) or (isinstance(status, int) and status >= 500)
+
 
 # 复制改造时替换这里，或使用 --config JSON。
 SITES = {
@@ -100,6 +107,14 @@ def load_config(argv: list[str]) -> tuple[dict, list, str, str, tuple[float, flo
     gap = tuple(data.get("gap", DEFAULT_GAP))
     if len(gap) != 2:
         raise ValueError("gap 必须是 [最短秒数, 最长秒数]")
+    for sid, site in data["sites"].items():
+        for key in ("result_url_regex", "pdf_result_region_pattern"):
+            pattern = site.get(key)
+            if pattern:
+                try:
+                    re.compile(pattern)
+                except re.error as exc:
+                    raise ValueError(f"站点 {sid} 的 {key} 无法编译：{exc}") from exc
     return (
         data["sites"],
         targets,
@@ -152,12 +167,36 @@ def _has_result_signal(pg, cfg: dict, home_url: str) -> bool:
         return False
 
 
-def _page_fingerprint(pg) -> tuple[str, str]:
-    """Current page identity: used to prove a form submit actually changed the page."""
+def _request_matches_keyword(req, keyword: str) -> bool:
+    """A new request that actually carries the query (URL or POST body)."""
     try:
-        return (pg.url, pg.locator("body").inner_text(timeout=2000))
+        blob = (req.url or "") + "\n" + (getattr(req, "post_data", None) or "")
+        return bool(keyword) and keyword in urllib.parse.unquote_plus(blob)
     except Exception:
-        return ("", "")
+        return False
+
+
+@contextlib.contextmanager
+def _watch_keyword_requests(ctx, keyword: str):
+    """Collect matching requests from the moment we are about to submit.
+
+    This replaces the old body-fingerprint: a ticker or countdown changing must
+    not count as a new result; a real repeated POST with identical text does.
+    """
+    matched = []
+
+    def on_request(req):
+        if _request_matches_keyword(req, keyword):
+            matched.append(req)
+
+    ctx.on("request", on_request)
+    try:
+        yield matched
+    finally:
+        try:
+            ctx.remove_listener("request", on_request)
+        except Exception:
+            pass
 
 
 def _captcha_gate(ctx, page, events: list | None = None) -> None:
@@ -177,7 +216,8 @@ def _captcha_gate(ctx, page, events: list | None = None) -> None:
 
 
 def _wait_result(ctx, source_pg, before_pages: set, home_url: str, cfg: dict,
-                 captcha_events: list | None = None, before_fingerprint=None):
+                 captcha_events: list | None = None, keyword: str | None = None,
+                 matched_requests: list | None = None):
     """同时观察 popup 和同页结果；popup 的 about:blank 要等到真实 URL 出现。"""
     deadline = time.time() + float(cfg.get("result_timeout", 12))
     while time.time() < deadline:
@@ -185,23 +225,44 @@ def _wait_result(ctx, source_pg, before_pages: set, home_url: str, cfg: dict,
         _captcha_gate(ctx, source_pg, captcha_events)
         new_pages = [p for p in ctx.pages if p not in before_pages and not p.is_closed()]
         if new_pages:
-            candidate = new_pages[-1]
-            try:
-                if candidate.url == "about:blank":
-                    candidate.wait_for_timeout(300)
-                if candidate.url != "about:blank":
+            ready = []
+            for candidate in new_pages:
+                try:
+                    if candidate.url == "about:blank":
+                        candidate.wait_for_timeout(300)
+                    if candidate.url == "about:blank":
+                        continue
                     try:
                         candidate.wait_for_load_state("domcontentloaded", timeout=8000)
                     except Exception:
                         pass
                     candidate.wait_for_timeout(int(cfg.get("settle_ms", 2500)))
-                    return candidate, True
-            except Exception:
-                pass
+                    ready.append(candidate)
+                except Exception:
+                    pass
+            if ready:
+                if matched_requests is not None and not matched_requests:
+                    source_pg.wait_for_timeout(300)
+                    continue
+                passing = []
+                for candidate in ready:
+                    try:
+                        ok, _why = valid_result_page(candidate, cfg, keyword or "")
+                    except Exception:
+                        ok = False
+                    if ok:
+                        passing.append(candidate)
+                if len(passing) == 1:
+                    return passing[0], True
+                # 多张新页都有结果页信号：归属不明，不再「取最后一个」。
+                source_pg.wait_for_timeout(300)
+                continue
+            source_pg.wait_for_timeout(300)
+            continue
         if _has_result_signal(source_pg, cfg, home_url):
-            # A form may already contain a result block from the previous query.
-            # It is not a result signal until this submission changed the page.
-            if before_fingerprint is not None and _page_fingerprint(source_pg) == before_fingerprint:
+            # 表单的结果块可能是上次查询留下的。必须看到本次真正发出的、带关键词
+            # 的请求，才能把当前结果当作这次提交的响应（R03/R10）。
+            if matched_requests is not None and not matched_requests:
                 source_pg.wait_for_timeout(300)
                 continue
             source_pg.wait_for_timeout(int(cfg.get("settle_ms", 2500)))
@@ -250,36 +311,43 @@ def do_form_search(ctx, pg, cfg: dict, keyword: str,
 
     home_url = pg.url
     before_pages = set(ctx.pages)
-    before_fingerprint = _page_fingerprint(pg)
     clicked = False
-    for selector in _button_candidates(cfg):
-        button = pg.locator(selector)
-        if not _visible(button):
-            continue
-        try:
-            button.first.click(timeout=4000)
-        except Exception:
-            continue
-        clicked = True
-        # From here on the page may already have received a click.  Do NOT catch
-        # and continue the candidate loop: that would submit the same search twice.
-        result_pg, is_popup = _wait_result(
-            ctx, pg, before_pages, home_url, cfg, captcha_events,
-            before_fingerprint)
-        if result_pg:
-            return result_pg, is_popup, None
-        return None, False, f"已点击 {selector}，但未观察到结果页信号"
+    with _watch_keyword_requests(ctx, keyword) as matched_requests:
+        for selector in _button_candidates(cfg):
+            button = pg.locator(selector)
+            if not _visible(button):
+                continue
+            try:
+                button.first.click(timeout=4000)
+            except Exception as exc:
+                # Playwright can time out after the click was already delivered
+                # (navigation wait).  Never fall through to another button / Enter.
+                return None, False, (
+                    f"点击 {selector} 时异常，提交状态不明（不重试）："
+                    f"{type(exc).__name__}: {str(exc)[:120]}")
+            clicked = True
+            result_pg, is_popup = _wait_result(
+                ctx, pg, before_pages, home_url, cfg, captcha_events,
+                keyword, matched_requests)
+            if result_pg:
+                return result_pg, is_popup, None
+            return None, False, f"已点击 {selector}，但未观察到属于本次查询的结果页信号"
 
-    if not clicked and cfg.get("allow_enter", True):
-        box = _first_visible(pg, input_sel)
-        if box is None:
-            return None, False, "检索输入框已不可用"
-        box.press("Enter")
-        result_pg, is_popup = _wait_result(
-            ctx, pg, before_pages, home_url, cfg, captcha_events,
-            before_fingerprint)
-        if result_pg:
-            return result_pg, is_popup, None
+        if not clicked and cfg.get("allow_enter", True):
+            box = _first_visible(pg, input_sel)
+            if box is None:
+                return None, False, "检索输入框已不可用"
+            try:
+                box.press("Enter")
+            except Exception as exc:
+                return None, False, (
+                    f"回车提交时异常，提交状态不明（不重试）："
+                    f"{type(exc).__name__}: {str(exc)[:120]}")
+            result_pg, is_popup = _wait_result(
+                ctx, pg, before_pages, home_url, cfg, captcha_events,
+                keyword, matched_requests)
+            if result_pg:
+                return result_pg, is_popup, None
     return None, False, "未找到可用搜索按钮，回车也未触发结果页"
 
 
@@ -292,10 +360,25 @@ def valid_result_page(pg, cfg: dict, keyword: str) -> tuple[bool, str]:
     reason = bad_page_reason(body, title, pg.url)
     if reason:
         return False, reason
-    if cfg.get("result_selector") and pg.locator(cfg["result_selector"]).count():
-        return True, "命中配置的结果区选择器"
-    if cfg.get("result_url_regex") and re.search(cfg["result_url_regex"], pg.url, re.I):
-        return True, "URL 命中配置的结果页规则"
+    # 配置了的强条件不能失败后再让通用 “搜索结果” 标记兜底（审计 R04）。
+    # `result_selector` / `result_url_regex` 一旦配置就是必要条件。
+    strong = []
+    if cfg.get("result_selector"):
+        if not pg.locator(cfg["result_selector"]).count():
+            return False, "配置的结果区选择器未找到"
+        strong.append("命中配置的结果区选择器")
+    if cfg.get("result_url_regex"):
+        if not re.search(cfg["result_url_regex"], pg.url, re.I):
+            return False, "URL 未命中配置的结果页规则"
+        strong.append("URL 命中配置的结果页规则")
+    if keyword:
+        squashed = re.sub(r"\s+", "", body).lower()
+        wanted = re.sub(r"\s+", "", keyword).lower()
+        in_url = keyword in urllib.parse.unquote(pg.url)
+        if wanted not in squashed and not in_url:
+            return False, "正文与 URL 均未出现检索词（主体归属未能确认）"
+    if strong:
+        return True, " / ".join(strong)
     marks = tuple(cfg.get("result_marks", GENERIC_RESULT_MARK))
     if any(mark in body for mark in marks):
         return True, "正文命中结果页标记"
@@ -344,16 +427,28 @@ def main() -> int:
                 try:
                     if cfg["type"] == "url":
                         url = cfg["tmpl"].format(q=urllib.parse.quote(keyword))
-                        pg.goto(url, wait_until=cfg.get("wait", "domcontentloaded"), timeout=60000)
+                        resp = pg.goto(url, wait_until=cfg.get("wait", "domcontentloaded"), timeout=60000)
+                        if resp is not None and _blocking_http_status(resp.status):
+                            manual_list.append(
+                                f"{sid} {code}：HTTP {resp.status} 拒绝/未完成，整批停止"
+                            )
+                            batch_blocked = True
+                            break
                         pg.wait_for_timeout(int(cfg.get("settle_ms", 3500)))
                         _captcha_gate(ctx, pg, captcha_events)
                         result_pg = pg
                     elif cfg["type"] == "form":
-                        pg.goto(
+                        resp = pg.goto(
                             cfg["url"],
                             wait_until=cfg.get("wait", "domcontentloaded"),
                             timeout=60000,
                         )
+                        if resp is not None and _blocking_http_status(resp.status):
+                            manual_list.append(
+                                f"{sid} {code}：HTTP {resp.status} 拒绝/未完成，整批停止"
+                            )
+                            batch_blocked = True
+                            break
                         pg.wait_for_timeout(int(cfg.get("entry_settle_ms", 2000)))
                         _captcha_gate(ctx, pg, captcha_events)
                         result_pg, is_popup, error = do_form_search(

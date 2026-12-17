@@ -27,7 +27,7 @@ import sys
 import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from evidence_core import strip_print_furniture
+from evidence_core import file_sha256, strip_print_furniture
 
 CAPTCHA = re.compile(r"验证码|滑块|拖动.{0,4}完成|人机验证|安全验证|captcha", re.I)
 LOADING = re.compile(r"正在搜索|正在加载|正在查询|加载中|请稍[后候]|loading", re.I)
@@ -102,9 +102,13 @@ def _resolve_evidence_path(ledger: str, outdir: str, rec: dict) -> str:
         os.path.join(outdir, raw),                 # outdir == ledger dir
         os.path.join(outdir, os.path.basename(raw))  # outdir == PDF directory
     ]
-    for path in candidates:
-        if os.path.isfile(path):
-            return path
+    existing = [path for path in candidates if os.path.isfile(path)]
+    if existing and rec.get("sha256"):
+        for path in existing:
+            if file_sha256(path) == rec["sha256"]:
+                return path
+    if existing:
+        return existing[0]
     return candidates[0]
 
 
@@ -125,8 +129,15 @@ def main() -> int:
     bad, ok = [], 0
     for key, rec in sorted(d.items()):
         if not isinstance(rec, dict) or not rec.get("file"):
+            bad.append({"key": key, "问题": "台账记录缺少 file 字段，未复核",
+                        "file": rec.get("file") if isinstance(rec, dict) else None,
+                        "result": rec.get("result") if isinstance(rec, dict) else None})
             continue
-        why = audit_one(rec, _resolve_evidence_path(ledger, outdir, rec))
+        path = _resolve_evidence_path(ledger, outdir, rec)
+        why = audit_one(rec, path)
+        if os.path.isfile(path) and rec.get("sha256"):
+            if file_sha256(path) != rec["sha256"]:
+                why.insert(0, "文件 SHA-256 与台账不符（可能读到了同名错件）")
         if why:
             bad.append({"key": key, "问题": "；".join(why), "file": rec["file"],
                         "result": rec.get("result")})

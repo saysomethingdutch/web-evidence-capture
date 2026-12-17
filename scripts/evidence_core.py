@@ -102,11 +102,43 @@ def _counts(flat: str) -> list[int]:
     return nums
 
 
+_COUNT_CONTEXT_IGNORE_RE = re.compile(r"收藏|点赞|评论|浏览|关注|粉丝|分享|喜欢|下载")
+
+
+def _has_other_positive_count(body_flat: str, scope_flat: str) -> bool:
+    """A positive count outside the result area that looks like the query total.
+
+    Counts explicitly labelled as favourites, comments, views etc. are noise.
+    If any unlabelled positive count is found, an "empty" conclusion conflicts
+    with the page and must go to manual review (audit R01).
+    """
+    for pattern in COUNT_PATTERNS:
+        for m in pattern.finditer(body_flat):
+            try:
+                n = int(m.group(1).replace(",", "").replace("，", ""))
+            except (ValueError, IndexError):
+                continue
+            if n <= 0:
+                continue
+            # Look only at the label immediately before the count: in
+            # 我的收藏 共 9 条 the word 收藏 belongs to the count; the short
+            # tail after a main total may mention 收藏 later in the page.
+            context = body_flat[max(0, m.start() - 12):m.start()]
+            if not _COUNT_CONTEXT_IGNORE_RE.search(context):
+                return True
+    return False
+
+
 def bad_page_reason(text: str, title: str = "", url: str = "") -> str | None:
     """只匹配明确的错误/认证语句；不要用裸“登录”二字误伤正常结果页导航栏。"""
     flat = compact("\n".join((title, url, text[:4000])))
     if not flat:
         return "页面正文为空"
+    # 多提示同时出现时（如「访问过于频繁，请稍后重试」），先认能决定整批停止的
+    # 风控/限流词，不能被前面较泛的「请稍后重试」抢走（审计 R09）。
+    for hint in BLOCKING_REASON_HINTS:
+        if compact(hint) in flat:
+            return f"错误/风控页：{hint}"
     for phrase in ERROR_PHRASES:
         if compact(phrase) in flat:
             return f"错误/风控页：{phrase}"
@@ -126,7 +158,9 @@ def bad_page_reason(text: str, title: str = "", url: str = "") -> str | None:
     # 「HTTP/WAF 拦截页」，元凶是新闻链接里的一段哈希 …bbdc429dad33…，其中含 429。
     # 正常证据被误扔进隔离区，比漏判一个拦截页更糟——拦截页还有正文空、
     # ERROR_PHRASES 等多重兜底，而误伤是静默的。
-    head = compact("\n".join((title, url)))
+    # 只看标题。URL 的查询参数可能正好有 catalog=429（审计 R09 的 ordinary_code），
+    # 把 URL 拼进来会把正常结果页误认成 HTTP/WAF 拦截页。
+    head = compact(title)
     if re.search(r"(?:^|[^0-9])(?:403|412|429)(?:[^0-9]|$)", head):
         return "HTTP/WAF 拦截页"
     return None
@@ -147,21 +181,27 @@ def _extract_result_region(text: str, result_region_pattern: str | None) -> str 
 def strip_print_furniture(text: str) -> str:
     """去掉每页的首行（页眉：标题+时间）和末行（页脚：网址+页码）。"""
     out = []
-    for page in text.split("\f"):
+    raw_pages = text.split("\f")
+    single_page = len([p for p in raw_pages if p.strip()]) == 1
+    for page in raw_pages:
         lines = [x for x in page.splitlines() if x.strip()]
         if len(lines) > 2:
             lines = lines[1:-1]
-        elif len(lines) == 2 and _looks_like_print_furniture_only(lines):
+        elif single_page and len(lines) == 2 and _looks_like_print_furniture_only(lines):
             # A body-less print has exactly two lines: the Chrome header and footer.
-            # Only drop both when they really look like print furniture; a short
-            # but real two-line body must survive.
+            # Only do this for a single-page print: on page 2 of a multi-page
+            # document, a date + URL line can be real body text (audit R02).
+            # A short but real two-line body must survive too.
             lines = []
         out.append("\n".join(lines))
     return "\n".join(out)
 
 
 _PRINT_FOOTER_RE = re.compile(r"(?:https?://|www\.)\S+", re.I)
-_PRINT_PAGENUM_RE = re.compile(r"(?:^|\s)\d{1,3}\s*/\s*\d{1,3}\s*$")
+_PRINT_PAGENUM_RE = re.compile(
+    r"(?:^|\s)(?:\d{1,3}\s*/\s*\d{1,3}"
+    r"|Page\s+\d{1,3}\s+of\s+\d{1,3}"
+    r"|第?\s*\d{1,3}\s*页[，,\s]*(?:共|总)?\s*\d{1,3}\s*页)\s*$", re.I)
 _PRINT_HEADER_DATE_RE = re.compile(
     r"\b\d{1,4}[./-]\d{1,2}[./-]\d{1,4}\b|\b\d{1,2}:\d{2}\b|年.{0,3}月|月.{0,3}日")
 
@@ -187,7 +227,10 @@ def classify_pdf_text(
     “真命中/疑拆词”；否则非零结果统一交人工核阅。
     """
     body = strip_print_furniture(text)
-    if len(compact(body)) < 20:
+    body_flat = compact(body)
+    # A short result line is legal (e.g. “搜索结果 SAMPLE-A 共0条”); do not
+    # reject it by a length heuristic.  Only a truly empty body is invalid here.
+    if len(body_flat) < 5:
         return "⚠无效证据页", "剥离页眉页脚后正文为空或过短"
 
     # **判定前先剥掉打印页眉页脚。** 页眉印的是 document.title，单页应用常年停在
@@ -199,10 +242,15 @@ def classify_pdf_text(
     if reason:
         return "⚠无效证据页", reason
 
+    if keyword and compact(keyword) not in body_flat:
+        # The footer URL also contains the keyword; only the body (after
+        # removing print furniture) proves what was actually printed.
+        return "★疑模糊匹配需甄别", "存档 PDF 正文中未出现检索词，主体归属不能确认"
+
     # **零结果 / 空措辞也要在「已配置的结果区」里找。** 只看全页时，侧栏收藏夹的
     # “暂无数据”会把主列表明明有记录的结果页判成无记录（实测 list_sidebar）。
     # 配置了结果区却提取不到时，不能退回全页判空，直接转人工。
-    region = _extract_result_region(text, result_region_pattern) if result_region_pattern else None
+    region = _extract_result_region(body, result_region_pattern) if result_region_pattern else None
     if result_region_pattern and region is None:
         return "★疑模糊匹配需甄别", "配置的结果区正则未命中，需人工确认"
     scope_flat = compact(region) if region is not None else compact(text)
@@ -222,8 +270,14 @@ def classify_pdf_text(
         return "★有结果需核阅", f"结果计数为非零（{max(positive_counts)}）"
 
     if zero_count:
+        if _has_other_positive_count(body_flat, scope_flat):
+            return "★疑模糊匹配需甄别", "结果区零计数与页面中的其它正计数冲突，需人工确认"
         return "无记录", "结果计数明确为 0"
     if empty_hit:
+        if result_region_pattern is None:
+            return "★疑模糊匹配需甄别", "未配置结果区，正文里的空措辞不能单独证明该主体无记录"
+        if _has_other_positive_count(body_flat, scope_flat):
+            return "★疑模糊匹配需甄别", "结果区空措辞与页面中的其它正计数冲突，需人工确认"
         return "无记录", f"页面明确显示“{empty_hit}”"
 
     # 没有可复核的零结果或非零计数，不能靠关键词回显猜结论。
@@ -243,7 +297,8 @@ def result_family(result: str) -> str:
 BLOCKING_REASON_HINTS = (
     "访问过于频繁", "访问频率过高", "访问受限", "请求被阻断", "拒绝访问",
     "访问被拒绝", "访问异常", "异常访问", "账号被封", "账号封禁", "账号异常",
-    "封禁", "WAF", "HTTP/WAF 拦截页",
+    "封禁", "WAF", "HTTP/WAF 拦截页", "too many requests", "too many request",
+    "rate limit", "rate limited",
 )
 
 

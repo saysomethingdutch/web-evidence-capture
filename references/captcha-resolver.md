@@ -135,11 +135,12 @@ python3 -m pip install -r requirements.txt
 ddddocr 官方 README 写「最大 Python 3.12」，但本机 3.14.7 跑通；保守选官方支持
 的 Python 3.10–3.12 更稳。系统还要有 Google Chrome、poppler（`pdftotext`）。
 
-`python3 -m unittest discover -s tests -v` 现有 32 项：证据分层 / `strip_print_furniture`
+`python3 -m unittest discover -s tests -v` 现有 38 项：证据分层 / `strip_print_furniture`
 共享；点选词解析；分配问题；合成滑块缺口；Playwright 下的验证码信号/滑块结构；
 本地 HTTPServer 上的图形码（识别→填框→提交→结果页）和滑块（结构→拖动→成功）端到端。
-另有 7 项以真实 Chrome 打印/共享分类器跑的 runner 证据回归：F01 校验后跳转、
-F02 旧表单结果失效、F05 限流停批、F06 点击后异常不二次提交、F04/F08 单页拒收与退出码。
+另有 10 项用真 Chrome 打印/共享分类器跑的 runner 证据回归：F01 校验后跳转、
+F02 旧结果/真实请求、R05 实际 HTTP 429、R06 不覆盖原文件、F05 限流停批、
+F06 点击后异常不二次提交、F04/F08 单页拒收与退出码。
 **这些用合成页面和合成图，不代表任何具体政务站的识别成功率**；新站要实测，
 按 `verified_sites.json` 的纪律重新验证。
 
